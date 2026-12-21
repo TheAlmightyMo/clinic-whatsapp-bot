@@ -2,8 +2,10 @@ using ClinicBot.Api.BackgroundServices;
 using ClinicBot.Infrastructure;
 using ClinicBot.Infrastructure.Persistence;
 using ClinicBot.Infrastructure.Queue;
+using ClinicBot.Infrastructure.Seeding;
 using ClinicBot.Infrastructure.WhatsApp;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -39,9 +41,26 @@ builder.Services.AddSingleton<KeyedAsyncLock>();
 builder.Services.AddScoped<InboundProcessor>();
 builder.Services.AddHostedService<InboundWorker>();
 
+builder.Services.AddScoped<DemoSeeder>();
+
 builder.Services.AddControllers();
 
 var app = builder.Build();
+
+// Idempotent demo seed at startup (DATA_MODEL.md section 5): clinic, services,
+// working hours. A seed failure must not stop the API from starting.
+using (var scope = app.Services.CreateScope())
+{
+    try
+    {
+        await scope.ServiceProvider.GetRequiredService<DemoSeeder>().SeedAsync();
+    }
+    catch (Exception ex)
+    {
+        scope.ServiceProvider.GetRequiredService<ILogger<Program>>()
+            .LogError(ex, "Demo seed failed at startup");
+    }
+}
 
 app.MapControllers();
 

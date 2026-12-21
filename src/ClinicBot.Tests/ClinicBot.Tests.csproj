@@ -26,4 +26,10 @@
     <ProjectReference Include="..\ClinicBot.Infrastructure\ClinicBot.Infrastructure.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Content Include="..\ClinicBot.Api\Seeding\clinic-seed.json" Link="Seeding\clinic-seed.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
 </Project>
