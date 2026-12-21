@@ -1,0 +1,25 @@
+# Normalize all text files to LF in the repository and the working tree.
+# Keeps a Windows checkout from triggering "LF will be replaced by CRLF"
+# warnings, and gives anyone who clones the repo identical line endings.
+* text=auto eol=lf
+
+# Source and config (explicit for clarity)
+*.cs       text eol=lf diff=csharp
+*.csproj   text eol=lf
+*.sln      text eol=lf
+*.json     text eol=lf
+*.md       text eol=lf
+*.yml      text eol=lf
+*.yaml     text eol=lf
+*.sh       text eol=lf
+*.ps1      text eol=lf
+*.config   text eol=lf
+
+# Binary files (never normalize or diff)
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.dll  binary
+*.snk  binary
