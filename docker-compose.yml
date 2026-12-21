@@ -1,0 +1,26 @@
+# PostgreSQL for clinic-whatsapp-bot (ARCHITECTURE.md section 11).
+#
+# NOTE: this repo's local setup runs against a LOCAL PostgreSQL instance on
+# localhost:5432, not this container. This file is provided because the spec
+# asks for it; if you start it while a local PostgreSQL is already using 5432,
+# the port will clash — stop the local server first or change the host port.
+#
+# The password is NOT stored here. Provide it when starting, e.g.
+#   POSTGRES_PASSWORD=yourpassword docker compose up -d
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: clinicbot-postgres
+    environment:
+      POSTGRES_DB: clinicbot
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    ports:
+      - "5432:5432"
+    volumes:
+      - clinicbot-pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+
+volumes:
+  clinicbot-pgdata:
