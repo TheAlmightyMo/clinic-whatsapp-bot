@@ -1,0 +1,127 @@
+namespace ClinicBot.Domain.Messaging;
+
+/// <summary>
+/// Every patient-facing string, ar/en, keyed (CONSTITUTION art. 8; the text from
+/// CONVERSATION_SPEC.md section 4). The strings here are the source of truth for
+/// what the patient reads; placeholders in {braces} are filled by the state
+/// machine. WhatsApp formatting uses single markers (*bold*), never Markdown.
+/// </summary>
+public static class BotMessages
+{
+    public readonly record struct Message(string Ar, string En)
+    {
+        public string For(string language) => language == "en" ? En : Ar;
+    }
+
+    private static readonly Dictionary<string, Message> Map = new(StringComparer.Ordinal)
+    {
+        // 4.1 greeting + services list
+        ["greeting_body"] = new(
+            "أهلاً وسهلاً في عيادة سمايل لاين لطب الأسنان 🦷\nاختر الخدمة اللي تهمك، أو اكتب سؤالك وأنا أساعدك.",
+            "Welcome to SmileLine Dental Clinic 🦷\nPick a service, or just type your question."),
+        ["services_header"] = new("خدماتنا", "Our services"),
+        ["services_footer"] = new("عيادة سمايل لاين · دبي", "SmileLine Dental Clinic · Dubai"),
+        ["services_button"] = new("اختر الخدمة", "Choose service"),
+        ["service_row_description"] = new("{duration} دقيقة · {price} درهم", "{duration} min · AED {price}"),
+
+        // 4.2 service details
+        ["service_details_body"] = new(
+            "*{name}*\nالمدة: {duration} دقيقة\nالسعر: {price} درهم\n{description}\nتحب تحجز؟",
+            "*{name}*\nDuration: {duration} min\nPrice: AED {price}\n{description}\nWould you like to book?"),
+        ["btn_book_now"] = new("احجز الآن", "Book now"),
+        ["btn_book_other"] = new("خدمة تانية", "Other service"),
+        ["btn_book_team"] = new("كلّم الفريق", "Talk to team"),
+
+        // 4.3 slots offer
+        ["slots_offer_body"] = new(
+            "أقرب المواعيد المتاحة:\n١) {slot1_label}\n٢) {slot2_label}\n٣) {slot3_label}",
+            "Next available appointments:\n1) {slot1_label}\n2) {slot2_label}\n3) {slot3_label}"),
+        ["btn_more_times"] = new("أوقات تانية", "More times"),
+
+        // 4.4 booking summary
+        ["booking_summary_body"] = new(
+            "تأكيد الحجز:\nالخدمة: {name}\nالوقت: {slot_label} ({duration} دقيقة)\nالمكان: {address}\nالسعر: {price} درهم — يُدفع في العيادة\nنأكد الحجز؟",
+            "Booking summary:\nService: {name}\nTime: {slot_label} ({duration} min)\nLocation: {address}\nPrice: AED {price} — payable at the clinic\nConfirm this booking?"),
+        ["btn_confirm"] = new("أكد الحجز", "Confirm"),
+        ["btn_change_time"] = new("غيّر الوقت", "Change time"),
+        ["btn_cancel"] = new("إلغاء", "Cancel"),
+
+        // 4.5 booking confirmed
+        ["booking_confirmed_body"] = new(
+            "تم تأكيد حجزك ✅\nرقم الحجز: {booking_number}\n{slot_label}\n{name} · {duration} دقيقة\n{address}\n\nبنبعتلك تذكير قبل الموعد. لو محتاج تغيّر، اكتب: موعدي",
+            "Your appointment is confirmed ✅\nBooking number: {booking_number}\n{slot_label}\n{name} · {duration} min\n{address}\n\nWe'll send you a reminder before your visit. To check your booking, type: my appointment"),
+
+        // 4.6 post booking
+        ["post_booking_body"] = new("تحب تعمل إيه كمان؟", "Anything else?"),
+        ["btn_book_new"] = new("احجز تاني", "Book again"),
+        ["btn_my_appointment"] = new("موعدي", "My appointment"),
+
+        // 4.7 handoff
+        ["handoff_notice"] = new(
+            "وصلت رسالتك لفريق العيادة، وحد هيرد عليك في أقرب وقت خلال ساعات العمل (٩ صباحاً – ٦ مساءً، الجمعة إجازة).",
+            "Your message is with the clinic team. Someone will reply during working hours (9 AM – 6 PM, closed Friday)."),
+        ["emergency_notice"] = new(
+            "لو الألم شديد أو فيه نزيف، من فضلك اتصل بالعيادة على {phone_display} أو رُوح أقرب مركز طوارئ.\nحوّلت رسالتك لفريق العيادة.",
+            "If the pain is severe or there is bleeding, please call the clinic on {phone_display} or go to the nearest emergency department.\nI've passed your message to the clinic team."),
+
+        // 4.8 reminder
+        ["reminder_body"] = new(
+            "تذكير بموعدك 🦷\n{name}\n{slot_label}\n{address}\nلو محتاج تغيّر الموعد، اكتب: موعدي",
+            "Appointment reminder 🦷\n{name}\n{slot_label}\n{address}\nTo check your booking, type: my appointment"),
+
+        // 4.9 admin info
+        ["hours"] = new(
+            "ساعات العمل: السبت – الخميس، ٩ صباحاً – ٦ مساءً. الجمعة إجازة.",
+            "Working hours: Sat–Thu, 9 AM – 6 PM. Closed Friday."),
+        ["location"] = new(
+            "العنوان: {address}\nتقدر تفتح الموقع على الخريطة من هنا: {maps_link}",
+            "Address: {address}\nMap: {maps_link}"),
+        ["prices_header"] = new("أسعارنا:", "Our prices:"),
+        ["prices_row"] = new("{name} — {price} درهم ({duration} دقيقة)", "{name} — AED {price} ({duration} min)"),
+        ["my_appointment_found"] = new(
+            "أقرب موعد ليك:\n{booking_number}\n{slot_label}\n{name}\nلو محتاج تغيّر، كلّم الفريق.",
+            "Your next appointment:\n{booking_number}\n{slot_label}\n{name}\nTo change it, talk to the team."),
+        ["my_appointment_none"] = new(
+            "مفيش حجز مسجّل على الرقم ده. تحب تحجز؟",
+            "No booking found on this number. Would you like to book?"),
+        ["no_availability"] = new(
+            "مفيش مواعيد متاحة في الأيام الجاية. حوّلت طلبك للفريق وهما هيكلموك بمواعيد تانية.",
+            "No appointments available in the coming days. I've passed your request to the team."),
+        ["slot_taken"] = new(
+            "الوقت ده اتحجز للتو. دي أقرب مواعيد تانية:",
+            "That time was just taken. Here are the next available ones:"),
+        ["unsupported_media"] = new(
+            "معلش، مش بقدر أفتح الصور والرسايل الصوتية. اكتبلي بالكتابة وأنا أساعدك.",
+            "Sorry, I can't open images or voice notes. Please type your message."),
+        ["unknown_first"] = new(
+            "معلش، ما وصلنيش قصدك. تحب تحجز موعد، تعرف الأسعار، ولا تكلم حد من الفريق؟",
+            "Sorry, I didn't get that. Do you want to book, see prices, or talk to the team?"),
+        ["cancel_ack"] = new(
+            "تمام، مفيش حجز. تحب نبدأ من الأول؟",
+            "Okay, no booking made. Start again?"),
+        ["more_slots_handoff"] = new(
+            "تحب حد من الفريق يساعدك في اختيار الوقت؟",
+            "Would you like someone from the team to help you pick a time?"),
+        ["medical_redirect"] = new(
+            "سؤالك طبي، والفريق هو اللي يقدر يساعدك فيه. حوّلت رسالتك لهم.",
+            "That's a medical question — the clinic team can help. I've passed it to them."),
+
+        // unknown_first buttons (4.9)
+        ["btn_unknown_book"] = new("احجز", "Book"),
+        ["btn_unknown_prices"] = new("الأسعار", "Prices"),
+        ["btn_unknown_team"] = new("كلّم الفريق", "Talk to team"),
+    };
+
+    public static Message Get(string key)
+        => Map.TryGetValue(key, out var message)
+            ? message
+            : throw new KeyNotFoundException($"BotMessages has no key '{key}'.");
+
+    public static string Get(string key, string language) => Get(key).For(language);
+
+    public static bool Has(string key) => Map.ContainsKey(key);
+
+    public static IReadOnlyCollection<string> Keys => Map.Keys;
+
+    public static IReadOnlyDictionary<string, Message> All => Map;
+}
