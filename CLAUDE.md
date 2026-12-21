@@ -12,7 +12,9 @@ Rules that cannot be broken:
 - Official WhatsApp Cloud API only. No Baileys, whatsapp-web.js or browser automation.
 - No secret in code, config, commits or chat. dotnet user-secrets and env vars only.
 - Every outbound message goes through IWhatsAppSender.
-- The webhook verifies, logs, queues and returns 200. Nothing else, never an error.
+- The webhook verifies, logs, queues and returns 200. Nothing else. Always return 200 for any
+  request with a valid signature, even if internal processing fails. A request with an
+  invalid signature did not come from Meta and returns 401.
 - State changes happen only inside ConversationStateMachine, and are logged.
 - UTC in the database, clinic timezone only in presentation, never DateTime.Now.
 - Patient-facing text lives only in BotMessages (ar/en).
