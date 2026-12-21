@@ -1,4 +1,5 @@
 using ClinicBot.Infrastructure.Persistence;
+using ClinicBot.Infrastructure.WhatsApp;
 using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -19,9 +20,17 @@ builder.Services.AddDbContext<AppDbContext>(options =>
             npgsql.MigrationsAssembly(typeof(AppDbContext).Assembly.GetName().Name))
         .UseSnakeCaseNamingConvention());
 
+builder.Services.Configure<WhatsAppOptions>(
+    builder.Configuration.GetSection(WhatsAppOptions.SectionName));
+
+// The app secret (for X-Hub-Signature-256) comes from user-secrets / env only.
+var appSecret = builder.Configuration[$"{WhatsAppOptions.SectionName}:AppSecret"] ?? string.Empty;
+builder.Services.AddSingleton<IWebhookSignatureVerifier>(_ => new WebhookSignatureVerifier(appSecret));
+
+builder.Services.AddControllers();
+
 var app = builder.Build();
 
-// Session 1 is skeleton only: no webhook, no WhatsApp client, no dashboard.
-// Endpoints arrive in later sessions as API_CONTRACT.md specifies.
+app.MapControllers();
 
 app.Run();
