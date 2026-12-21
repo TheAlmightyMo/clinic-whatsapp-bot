@@ -1,4 +1,7 @@
+using ClinicBot.Api.BackgroundServices;
+using ClinicBot.Infrastructure;
 using ClinicBot.Infrastructure.Persistence;
+using ClinicBot.Infrastructure.Queue;
 using ClinicBot.Infrastructure.WhatsApp;
 using Microsoft.EntityFrameworkCore;
 
@@ -26,6 +29,15 @@ builder.Services.Configure<WhatsAppOptions>(
 // The app secret (for X-Hub-Signature-256) comes from user-secrets / env only.
 var appSecret = builder.Configuration[$"{WhatsAppOptions.SectionName}:AppSecret"] ?? string.Empty;
 builder.Services.AddSingleton<IWebhookSignatureVerifier>(_ => new WebhookSignatureVerifier(appSecret));
+
+builder.Services.Configure<BotOptions>(builder.Configuration.GetSection(BotOptions.SectionName));
+
+// Inbound pipeline (ARCHITECTURE.md sections 3 and 7): in-process queue, a
+// per-sender lock, and a background worker that persists each message.
+builder.Services.AddSingleton<IInboundQueue, InboundQueue>();
+builder.Services.AddSingleton<KeyedAsyncLock>();
+builder.Services.AddScoped<InboundProcessor>();
+builder.Services.AddHostedService<InboundWorker>();
 
 builder.Services.AddControllers();
 

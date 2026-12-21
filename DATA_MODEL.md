@@ -100,17 +100,21 @@ appointments 1───1 reminder_outbox
 
 ### 2.4 `patients`
 
+> **تعديل (٢١ ديسمبر ٢٠٢٦ — هوية المريض):** أرقام اختبار ميتا الجديدة بتبعت في الـ webhook هوية مستخدم (`user_id`/`username`) من غير رقم تليفون (`wa_id`). القرار: المريض يتحدد بـ **`user_id`**، و`wa_id` بقى **اختياري (nullable)**، و`username` **ليبل عرض بس** مش مفتاح.
+
 | العمود | النوع | القيود | ملاحظات |
 |---|---|---|---|
 | `id` | uuid | PK | |
 | `clinic_id` | uuid | FK, not null | |
-| `wa_id` | varchar(20) | not null | أرقام E.164 من غير +، مثال `971501234567` |
+| `user_id` | text | not null | هوية المستخدم من الـ webhook (`contacts[0].user_id` / `messages[0].from_user_id`)، مثال `EG.1161603973157445` — ده المفتاح |
+| `wa_id` | varchar(20) | null | رقم E.164 من غير + لو ميتا بعته، مثال `971501234567`؛ ممكن يكون فاضي في الصيغة الجديدة |
+| `username` | text | null | `contacts[0].profile.username` — ليبل عرض بس، مش مفتاح |
 | `profile_name` | text | null | `contacts[0].profile.name` من ميتا |
 | `preferred_language` | char(2) | not null, default `ar` | `ar` \| `en` |
 | `first_seen_at` | timestamptz | not null | |
 | `last_seen_at` | timestamptz | not null | |
 
-**Unique:** `(clinic_id, wa_id)`. **Index:** `wa_id`.
+**Unique:** `(clinic_id, user_id)`. **Index:** `user_id`، و`wa_id` (جزئي: `WHERE wa_id IS NOT NULL`).
 
 ### 2.5 `conversations`
 

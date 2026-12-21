@@ -460,8 +460,16 @@ namespace ClinicBot.Infrastructure.Persistence.Migrations
                         .HasColumnType("text")
                         .HasColumnName("profile_name");
 
-                    b.Property<string>("WaId")
+                    b.Property<string>("UserId")
                         .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("user_id");
+
+                    b.Property<string>("Username")
+                        .HasColumnType("text")
+                        .HasColumnName("username");
+
+                    b.Property<string>("WaId")
                         .HasMaxLength(20)
                         .HasColumnType("character varying(20)")
                         .HasColumnName("wa_id");
@@ -469,12 +477,16 @@ namespace ClinicBot.Infrastructure.Persistence.Migrations
                     b.HasKey("Id")
                         .HasName("pk_patients");
 
-                    b.HasIndex(new[] { "WaId" }, "ix_patients_wa_id")
-                        .HasDatabaseName("ix_patients_wa_id");
+                    b.HasIndex(new[] { "UserId" }, "ix_patients_user_id")
+                        .HasDatabaseName("ix_patients_user_id");
 
-                    b.HasIndex(new[] { "ClinicId", "WaId" }, "ux_patients_clinic_wa_id")
+                    b.HasIndex(new[] { "WaId" }, "ix_patients_wa_id")
+                        .HasDatabaseName("ix_patients_wa_id")
+                        .HasFilter("wa_id IS NOT NULL");
+
+                    b.HasIndex(new[] { "ClinicId", "UserId" }, "ux_patients_clinic_user_id")
                         .IsUnique()
-                        .HasDatabaseName("ux_patients_clinic_wa_id");
+                        .HasDatabaseName("ux_patients_clinic_user_id");
 
                     b.ToTable("patients", (string)null);
                 });

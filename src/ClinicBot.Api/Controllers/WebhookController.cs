@@ -2,6 +2,7 @@ using System.Text;
 using ClinicBot.Domain.Common;
 using ClinicBot.Domain.Entities;
 using ClinicBot.Infrastructure.Persistence;
+using ClinicBot.Infrastructure.Queue;
 using ClinicBot.Infrastructure.WhatsApp;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -15,17 +16,20 @@ public sealed class WebhookController : ControllerBase
 {
     private readonly IWebhookSignatureVerifier _signatureVerifier;
     private readonly AppDbContext _db;
+    private readonly IInboundQueue _queue;
     private readonly WhatsAppOptions _options;
     private readonly ILogger<WebhookController> _logger;
 
     public WebhookController(
         IWebhookSignatureVerifier signatureVerifier,
         AppDbContext db,
+        IInboundQueue queue,
         IOptions<WhatsAppOptions> options,
         ILogger<WebhookController> logger)
     {
         _signatureVerifier = signatureVerifier;
         _db = db;
+        _queue = queue;
         _options = options.Value;
         _logger = logger;
     }
@@ -78,10 +82,11 @@ public sealed class WebhookController : ControllerBase
         try
         {
             await LogEventsAsync(rawBody);
+            await EnqueueInboundAsync(rawBody);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Webhook logging failed after a valid signature");
+            _logger.LogError(ex, "Webhook post-processing failed after a valid signature");
         }
 
         return Ok(new { received = true });
@@ -92,6 +97,16 @@ public sealed class WebhookController : ControllerBase
         using var buffer = new MemoryStream();
         await Request.Body.CopyToAsync(buffer);
         return buffer.ToArray();
+    }
+
+    // Parse the body into inbound messages and hand them to the queue; the
+    // background worker persists them. Statuses and non-message events add nothing.
+    private async Task EnqueueInboundAsync(byte[] rawBody)
+    {
+        foreach (var message in InboundMessageParser.Parse(rawBody))
+        {
+            await _queue.EnqueueAsync(message);
+        }
     }
 
     private async Task LogEventsAsync(byte[] rawBody)
