@@ -59,7 +59,7 @@ public class InboundProcessorTests
             Options.Create(new BotOptions { ClinicSlug = Slug }),
             Options.Create(new WhatsAppOptions { PhoneNumberId = PhoneId }),
             new RuleBasedIntentInterpreter(),
-            new ConversationStateMachine(),
+            new ConversationStateMachine(new ClinicBot.Domain.Booking.SlotService()),
             new LoggingWhatsAppSender(NullLogger<LoggingWhatsAppSender>.Instance),
             NullLogger<InboundProcessor>.Instance);
 

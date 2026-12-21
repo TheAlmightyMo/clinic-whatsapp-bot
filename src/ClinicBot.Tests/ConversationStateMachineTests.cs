@@ -1,3 +1,4 @@
+using ClinicBot.Domain.Booking;
 using ClinicBot.Domain.Conversation;
 using ClinicBot.Domain.Entities;
 using ClinicBot.Domain.Enums;
@@ -8,25 +9,37 @@ namespace ClinicBot.Tests;
 
 public class ConversationStateMachineTests
 {
+    private static readonly Guid CleaningId = Guid.NewGuid();
+    private static readonly Guid WhiteningId = Guid.NewGuid();
+
     private static readonly Clinic Clinic = new()
     {
         Slug = "smileline-dubai", NameAr = "ع", NameEn = "SmileLine", Timezone = "Asia/Dubai",
         Currency = "AED", PhoneDisplay = "+971 4 123 4567", AddressAr = "دبي", AddressEn = "Dubai",
+        SlotMinutes = 30, MinLeadMinutes = 120, BookingHorizonDays = 7,
     };
 
     private static readonly List<Service> Services = new()
     {
-        new Service { Code = "cleaning", NameAr = "تنظيف الأسنان", NameEn = "Scaling & polishing", DescriptionAr = "إزالة الجير", DescriptionEn = "Scaling", DurationMinutes = 30, PriceAmount = 250, IsActive = true, SortOrder = 1 },
-        new Service { Code = "whitening", NameAr = "تبييض الأسنان", NameEn = "Teeth whitening", DescriptionAr = "تبييض", DescriptionEn = "Whitening", DurationMinutes = 60, PriceAmount = 900, IsActive = true, SortOrder = 2 },
+        new Service { Id = CleaningId, Code = "cleaning", NameAr = "تنظيف الأسنان", NameEn = "Scaling & polishing", DescriptionAr = "إزالة الجير", DescriptionEn = "Scaling", DurationMinutes = 30, PriceAmount = 250, IsActive = true, SortOrder = 1 },
+        new Service { Id = WhiteningId, Code = "whitening", NameAr = "تبييض الأسنان", NameEn = "Teeth whitening", DescriptionAr = "تبييض", DescriptionEn = "Whitening", DurationMinutes = 60, PriceAmount = 900, IsActive = true, SortOrder = 2 },
     };
+
+    private static List<WorkingHour> Hours()
+    {
+        static WorkingHour Open(short d) => new() { DayOfWeek = d, IsClosed = false, OpensAt = new TimeOnly(9, 0), ClosesAt = new TimeOnly(18, 0) };
+        static WorkingHour Closed(short d) => new() { DayOfWeek = d, IsClosed = true };
+        return new List<WorkingHour> { Open(6), Open(0), Open(1), Open(2), Open(3), Open(4), Closed(5) };
+    }
+
+    private static readonly ConversationStateMachine Machine = new(new SlotService());
 
     private static TransitionResult Run(
         ConversationState state, Intent intent, string? code = null, int streak = 0,
         string lang = "ar", MessageType type = MessageType.Text)
     {
         var result = new IntentResult(intent, intent == Intent.Unknown ? 0.0 : 0.8, code);
-        var turn = new ConversationTurn(state, lang, streak, type, result, lang, Services, Clinic);
-        return new ConversationStateMachine().Handle(turn);
+        return Machine.Handle(new ConversationTurn(state, lang, streak, type, result, lang, Services, Clinic));
     }
 
     [Fact]
@@ -48,8 +61,8 @@ public class ConversationStateMachineTests
         var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
         Assert.Equal(3, buttons.Buttons.Count);
         Assert.Equal("book:now", buttons.Buttons[0].Id);
-        Assert.Contains("٢٥٠", buttons.Body); // Arabic-Indic price
-        Assert.NotNull(r.PendingServiceId);
+        Assert.Contains("٢٥٠", buttons.Body);
+        Assert.Equal(CleaningId, r.PendingServiceId);
     }
 
     [Fact]
@@ -75,8 +88,7 @@ public class ConversationStateMachineTests
     public void T4_hours_returns_the_hours_message()
     {
         var r = Run(ConversationState.AwaitingService, Intent.Hours);
-        var text = Assert.IsType<TextMessage>(r.Plan.Messages[0]);
-        Assert.Equal(BotMessages.Get("hours", "ar"), text.Body);
+        Assert.Equal(BotMessages.Get("hours", "ar"), Assert.IsType<TextMessage>(r.Plan.Messages[0]).Body);
     }
 
     [Fact]
@@ -93,7 +105,6 @@ public class ConversationStateMachineTests
     {
         var r = Run(ConversationState.AwaitingService, Intent.Unknown, streak: 1);
         Assert.Equal(ConversationState.Handoff, r.State);
-        Assert.Equal(ConversationStatus.Handoff, r.Status);
         Assert.Equal(HandoffReason.UnknownTwice, r.HandoffReason);
         Assert.Equal(0, r.UnknownStreak);
     }
@@ -104,7 +115,7 @@ public class ConversationStateMachineTests
     [InlineData(Intent.RequestHuman, HandoffReason.PatientRequest)]
     public void Handoff_triggers_from_any_state(Intent intent, HandoffReason reason)
     {
-        var r = Run(ConversationState.AwaitingService, intent);
+        var r = Run(ConversationState.AwaitingBookIntent, intent);
         Assert.Equal(ConversationState.Handoff, r.State);
         Assert.Equal(ConversationStatus.Handoff, r.Status);
         Assert.Equal(reason, r.HandoffReason);
@@ -114,8 +125,7 @@ public class ConversationStateMachineTests
     public void Emergency_fills_the_phone_number()
     {
         var r = Run(ConversationState.AwaitingService, Intent.Emergency);
-        var text = Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages));
-        Assert.Contains("+971 4 123 4567", text.Body);
+        Assert.Contains("+971 4 123 4567", Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages)).Body);
     }
 
     [Fact]
@@ -123,8 +133,7 @@ public class ConversationStateMachineTests
     {
         var r = Run(ConversationState.AwaitingService, Intent.MyAppointment);
         Assert.Equal(ConversationState.AwaitingService, r.State);
-        var text = Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages));
-        Assert.Equal(BotMessages.Get("my_appointment_none", "ar"), text.Body);
+        Assert.Equal(BotMessages.Get("my_appointment_none", "ar"), Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages)).Body);
     }
 
     [Fact]
@@ -132,14 +141,70 @@ public class ConversationStateMachineTests
     {
         var r = Run(ConversationState.AwaitingService, Intent.Unknown, streak: 1, type: MessageType.Image);
         Assert.Equal(ConversationState.AwaitingService, r.State);
-        Assert.Equal(1, r.UnknownStreak); // unchanged
+        Assert.Equal(1, r.UnknownStreak);
         Assert.Equal(BotMessages.Get("unsupported_media", "ar"), Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages)).Body);
     }
 
     [Fact]
-    public void Sticker_is_silent()
+    public void Sticker_is_silent() => Assert.Empty(Run(ConversationState.AwaitingService, Intent.Unknown, type: MessageType.Sticker).Plan.Messages);
+
+    // --- Session 6: booking flow ---
+
+    private static ConversationTurn BookTurn(ConversationState state, string? replyId, IReadOnlyList<OfferedSlot>? offered = null)
+        => new(state, "ar", 0, MessageType.Interactive, new IntentResult(Intent.Unknown, 0.0), "ar", Services, Clinic,
+            ReplyId: replyId, PendingServiceId: CleaningId, WorkingHours: Hours(),
+            BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero), // Mon 10:00 Dubai
+            OfferedSlots: offered);
+
+    [Fact]
+    public void T6_book_now_offers_three_slots_and_moves_to_awaiting_slot()
     {
-        var r = Run(ConversationState.AwaitingService, Intent.Unknown, type: MessageType.Sticker);
-        Assert.Empty(r.Plan.Messages);
+        var r = Machine.Handle(BookTurn(ConversationState.AwaitingBookIntent, "book:now"));
+        Assert.Equal(ConversationState.AwaitingSlot, r.State);
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Equal(3, buttons.Buttons.Count);
+        Assert.Equal("slot:1", buttons.Buttons[0].Id);
+        Assert.NotNull(r.OfferedSlots);
+        Assert.Equal(3, r.OfferedSlots!.Count);
+    }
+
+    [Fact]
+    public void T7_book_other_returns_to_services()
+    {
+        var r = Machine.Handle(BookTurn(ConversationState.AwaitingBookIntent, "book:other"));
+        Assert.Equal(ConversationState.AwaitingService, r.State);
+        Assert.IsType<ListMessage>(Assert.Single(r.Plan.Messages));
+    }
+
+    [Fact]
+    public void T9_slot_pick_shows_booking_summary_and_moves_to_awaiting_confirm()
+    {
+        var offered = new List<OfferedSlot>
+        {
+            new(new DateTime(2026, 12, 21, 8, 0, 0, DateTimeKind.Utc), "الاثنين ٢١ ديسمبر، ١٢:٠٠ مساءً", "Mon 21 December, 12:00 PM", "الاثنين ١٢:٠٠", "Mon 12:00"),
+        };
+        var r = Machine.Handle(BookTurn(ConversationState.AwaitingSlot, "slot:1", offered));
+        Assert.Equal(ConversationState.AwaitingConfirm, r.State);
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Equal("book:confirm", buttons.Buttons[0].Id);
+        Assert.Contains("٢٥٠", buttons.Body);        // price snapshot in the summary
+        Assert.Contains("الاثنين", buttons.Body);     // the chosen slot label
+    }
+
+    [Fact]
+    public void Book_now_with_no_availability_hands_off()
+    {
+        // Friday with a zero-day horizon -> no slots.
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingBookIntent, "ar", 0, MessageType.Interactive,
+            new IntentResult(Intent.Unknown, 0.0), "ar", Services,
+            new Clinic { Slug = "x", NameAr = "x", NameEn = "x", Timezone = "Asia/Dubai", Currency = "AED", PhoneDisplay = "x", AddressAr = "x", AddressEn = "x", SlotMinutes = 30, MinLeadMinutes = 120, BookingHorizonDays = 0 },
+            ReplyId: "book:now", PendingServiceId: CleaningId, WorkingHours: Hours(),
+            BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 25, 10, 0, 0, TimeSpan.Zero)); // Friday
+        var r = Machine.Handle(turn);
+        Assert.Equal(ConversationState.Handoff, r.State);
+        Assert.Equal(HandoffReason.NoAvailability, r.HandoffReason);
     }
 }

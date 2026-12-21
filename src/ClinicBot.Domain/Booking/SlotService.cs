@@ -34,6 +34,11 @@ public sealed class SlotService
         int count = 3,
         int skip = 0)
     {
+        if (clinic.SlotMinutes <= 0 || durationMinutes <= 0)
+        {
+            return Array.Empty<SlotOption>(); // misconfigured — avoid an infinite step
+        }
+
         var tz = ResolveTimeZone(clinic.Timezone);
         var nowLocal = TimeZoneInfo.ConvertTime(nowUtc, tz).DateTime;
         var earliestLocal = nowLocal.AddMinutes(clinic.MinLeadMinutes);

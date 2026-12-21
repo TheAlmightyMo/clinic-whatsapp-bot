@@ -1,4 +1,5 @@
 using System.Text;
+using ClinicBot.Domain.Booking;
 using ClinicBot.Domain.Entities;
 using ClinicBot.Domain.Enums;
 using ClinicBot.Domain.Messaging;
@@ -15,35 +16,43 @@ public sealed record ConversationTurn(
     string DetectedLanguage,
     IReadOnlyList<Service> Services,
     Clinic Clinic,
-    Appointment? NearestAppointment = null);
+    Appointment? NearestAppointment = null,
+    string? ReplyId = null,
+    Guid? PendingServiceId = null,
+    IReadOnlyList<WorkingHour>? WorkingHours = null,
+    IReadOnlyList<BookedSlot>? BookedSlots = null,
+    DateTimeOffset NowUtc = default,
+    int SlotRound = 0,
+    IReadOnlyList<OfferedSlot>? OfferedSlots = null);
 
 /// <summary>
 /// The only place conversations.state changes (CONSTITUTION art. 6). Pure and
-/// side-effect free: it returns the new state, the messages to send, and the
-/// events to log; the caller applies them. Session 5 scope: T1–T5 and T20 from
-/// CONVERSATION_SPEC.md section 3.1, plus the handoff triggers and unsupported
-/// media that apply from any state. The booking states (T6+) arrive in later
-/// sessions; until then they fall back to re-showing the services (no dead-end).
+/// side-effect free. Session 5 covered T1–T5, T20, handoff and media; Session 6
+/// adds the booking path T6/T7 (book:now -> three real slots -> AwaitingSlot) and
+/// T9 (slot:n -> booking summary -> AwaitingConfirm). No booking is written yet
+/// (that is Session 7). "More times" (T10/T11) is deferred: three slot buttons
+/// are shown (per DEMO_SCRIPT 0:30), which uses all three WhatsApp button slots.
 /// </summary>
 public sealed class ConversationStateMachine
 {
+    private readonly SlotService _slotService;
+
+    public ConversationStateMachine(SlotService slotService) => _slotService = slotService;
+
     public TransitionResult Handle(ConversationTurn turn)
     {
         var lang = turn.DetectedLanguage;
 
-        // Sticker / reaction -> silence (CONVERSATION_SPEC.md section 6).
         if (turn.MessageType == MessageType.Sticker)
         {
-            return Keep(turn, lang, OutboundPlan.Empty);
+            return Keep(turn, lang, OutboundPlan.Empty); // silence (section 6)
         }
 
-        // Other media -> fixed reply, no state change, no unknown_streak change.
         if (IsUnsupportedMedia(turn.MessageType))
         {
             return Keep(turn, lang, OutboundPlan.Of(new TextMessage(BotMessages.Get("unsupported_media", lang))));
         }
 
-        // Handoff triggers from any state (section 5, H1–H3 / H7).
         switch (turn.Intent.Intent)
         {
             case Intent.Emergency:
@@ -53,22 +62,17 @@ public sealed class ConversationStateMachine
             case Intent.RequestHuman:
                 return Handoff(turn, lang, HandoffReason.PatientRequest, "handoff_notice");
             case Intent.MyAppointment:
-                return MyAppointment(turn, lang); // T20, any state
+                return MyAppointment(turn, lang); // T20
         }
 
-        // First message (New): T1 welcome + services.
-        if (turn.CurrentState == ConversationState.New)
+        return turn.CurrentState switch
         {
-            return Welcome(turn, lang);
-        }
-
-        if (turn.CurrentState == ConversationState.AwaitingService)
-        {
-            return HandleAwaitingService(turn, lang);
-        }
-
-        // Later-session states — keep the conversation safe for now.
-        return Welcome(turn, lang);
+            ConversationState.New => Welcome(turn, lang),
+            ConversationState.AwaitingService => HandleAwaitingService(turn, lang),
+            ConversationState.AwaitingBookIntent => HandleAwaitingBookIntent(turn, lang),
+            ConversationState.AwaitingSlot => HandleAwaitingSlot(turn, lang),
+            _ => Welcome(turn, lang), // later-session states: keep the conversation safe
+        };
     }
 
     private TransitionResult HandleAwaitingService(ConversationTurn turn, string lang)
@@ -87,17 +91,17 @@ public sealed class ConversationStateMachine
             }
 
             case Intent.BookService:
-                return AskWhichService(turn, lang); // "I want to book" without a service (E3)
+                return AskWhichService(turn, lang);
 
-            case Intent.Prices: // T3
+            case Intent.Prices:
                 return Transition(turn, lang, ConversationState.AwaitingService, 0, null,
                     OutboundPlan.Of(PricesList(turn, lang), ServicesList(turn, lang)), "prices");
 
-            case Intent.Hours: // T4
+            case Intent.Hours:
                 return Transition(turn, lang, ConversationState.AwaitingService, 0, null,
                     OutboundPlan.Of(new TextMessage(BotMessages.Get("hours", lang)), ServicesList(turn, lang)), "hours");
 
-            case Intent.Location: // T4
+            case Intent.Location:
                 return Transition(turn, lang, ConversationState.AwaitingService, 0, null,
                     OutboundPlan.Of(new TextMessage(LocationText(turn, lang)), ServicesList(turn, lang)), "location");
 
@@ -105,10 +109,171 @@ public sealed class ConversationStateMachine
                 return Transition(turn, lang, ConversationState.AwaitingService, 0, null,
                     OutboundPlan.Of(ServicesList(turn, lang)), "thanks");
 
-            default: // Unknown (T5)
+            default:
                 return Unknown(turn, lang);
         }
     }
+
+    private TransitionResult HandleAwaitingBookIntent(ConversationTurn turn, string lang)
+    {
+        switch (turn.ReplyId)
+        {
+            case "book:now": // T6
+                return OfferSlots(turn, lang);
+            case "book:other": // T7
+                return Welcome(turn, lang);
+            default:
+                // A different service name re-opens its details; otherwise re-show the pending one.
+                if (turn.Intent is { Intent: Intent.ServiceInquiry, ServiceCode: { } code })
+                {
+                    var picked = turn.Services.FirstOrDefault(s => s.Code == code);
+                    if (picked is not null)
+                    {
+                        return ServiceDetails(turn, lang, picked);
+                    }
+                }
+
+                var pending = FindPending(turn);
+                return pending is not null ? ServiceDetails(turn, lang, pending) : Welcome(turn, lang);
+        }
+    }
+
+    private TransitionResult HandleAwaitingSlot(ConversationTurn turn, string lang)
+    {
+        if (turn.ReplyId is { } reply && reply.StartsWith("slot:", StringComparison.Ordinal)
+            && int.TryParse(reply["slot:".Length..], out var n)
+            && turn.OfferedSlots is { } offered && n >= 1 && n <= offered.Count)
+        {
+            return BookingSummary(turn, lang, offered[n - 1]); // T9
+        }
+
+        // Unrecognised tap (incl. slot:more, deferred): re-show the stored slots.
+        if (turn.OfferedSlots is { Count: > 0 })
+        {
+            return ReofferStored(turn, lang, turn.OfferedSlots);
+        }
+
+        return Welcome(turn, lang);
+    }
+
+    private TransitionResult OfferSlots(ConversationTurn turn, string lang)
+    {
+        var service = FindPending(turn);
+        if (service is null || turn.WorkingHours is null)
+        {
+            return Welcome(turn, lang); // lost context -> restart safely
+        }
+
+        var slots = _slotService.NextSlots(
+            service.DurationMinutes, turn.WorkingHours, turn.BookedSlots ?? Array.Empty<BookedSlot>(),
+            turn.Clinic, turn.NowUtc, count: 3);
+
+        if (slots.Count == 0)
+        {
+            return HandoffNoAvailability(turn, lang); // H5
+        }
+
+        return SlotsOffer(turn, lang, slots);
+    }
+
+    private static TransitionResult SlotsOffer(ConversationTurn turn, string lang, IReadOnlyList<SlotOption> slots)
+    {
+        var header = BotMessages.Get("slots_offer_body", lang).Split('\n')[0];
+        var body = new StringBuilder(header);
+        var buttons = new List<ReplyButton>();
+        var offered = new List<OfferedSlot>();
+        for (var i = 0; i < slots.Count; i++)
+        {
+            var s = slots[i];
+            body.Append('\n').Append(Num(i + 1, lang)).Append(") ").Append(lang == "en" ? s.LabelEn : s.LabelAr);
+            buttons.Add(new ReplyButton($"slot:{i + 1}", lang == "en" ? s.ShortEn : s.ShortAr));
+            offered.Add(new OfferedSlot(s.StartUtc, s.LabelAr, s.LabelEn, s.ShortAr, s.ShortEn));
+        }
+
+        return new TransitionResult
+        {
+            State = ConversationState.AwaitingSlot,
+            Status = ConversationStatus.Bot,
+            UnknownStreak = 0,
+            PendingServiceId = turn.PendingServiceId,
+            OfferedSlots = offered,
+            SlotRound = 0,
+            Language = lang,
+            Plan = OutboundPlan.Of(new ButtonMessage(null, body.ToString(), null, buttons)),
+            Events = new TransitionEvent[]
+            {
+                new(ConversationEventType.StateTransition, turn.CurrentState.ToString(), ConversationState.AwaitingSlot.ToString()),
+                new(ConversationEventType.Intent, Detail: "slots_offered"),
+            },
+        };
+    }
+
+    private static TransitionResult ReofferStored(ConversationTurn turn, string lang, IReadOnlyList<OfferedSlot> offered)
+    {
+        var header = BotMessages.Get("slots_offer_body", lang).Split('\n')[0];
+        var body = new StringBuilder(header);
+        var buttons = new List<ReplyButton>();
+        for (var i = 0; i < offered.Count; i++)
+        {
+            body.Append('\n').Append(Num(i + 1, lang)).Append(") ").Append(lang == "en" ? offered[i].LabelEn : offered[i].LabelAr);
+            buttons.Add(new ReplyButton($"slot:{i + 1}", lang == "en" ? offered[i].ShortEn : offered[i].ShortAr));
+        }
+
+        return new TransitionResult
+        {
+            State = ConversationState.AwaitingSlot, Status = ConversationStatus.Bot, UnknownStreak = 0,
+            PendingServiceId = turn.PendingServiceId, Language = lang,
+            Plan = OutboundPlan.Of(new ButtonMessage(null, body.ToString(), null, buttons)),
+            Events = Array.Empty<TransitionEvent>(),
+        };
+    }
+
+    private TransitionResult BookingSummary(ConversationTurn turn, string lang, OfferedSlot slot)
+    {
+        var service = FindPending(turn);
+        if (service is null)
+        {
+            return Welcome(turn, lang);
+        }
+
+        var body = BotMessages.Get("booking_summary_body", lang)
+            .Replace("{name}", Name(service, lang))
+            .Replace("{slot_label}", lang == "en" ? slot.LabelEn : slot.LabelAr)
+            .Replace("{duration}", Num(service.DurationMinutes, lang))
+            .Replace("{address}", lang == "en" ? turn.Clinic.AddressEn : turn.Clinic.AddressAr)
+            .Replace("{price}", Num((int)service.PriceAmount, lang));
+
+        var buttons = new[]
+        {
+            new ReplyButton("book:confirm", BotMessages.Get("btn_confirm", lang)),
+            new ReplyButton("book:change", BotMessages.Get("btn_change_time", lang)),
+            new ReplyButton("book:cancel", BotMessages.Get("btn_cancel", lang)),
+        };
+
+        return new TransitionResult
+        {
+            State = ConversationState.AwaitingConfirm, Status = ConversationStatus.Bot, UnknownStreak = 0,
+            PendingServiceId = turn.PendingServiceId, Language = lang,
+            Plan = OutboundPlan.Of(new ButtonMessage(null, body, null, buttons)),
+            Events = new TransitionEvent[]
+            {
+                new(ConversationEventType.StateTransition, turn.CurrentState.ToString(), ConversationState.AwaitingConfirm.ToString()),
+                new(ConversationEventType.Intent, Detail: "slot_selected"),
+            },
+        };
+    }
+
+    private TransitionResult HandoffNoAvailability(ConversationTurn turn, string lang) => new()
+    {
+        State = ConversationState.Handoff, Status = ConversationStatus.Handoff,
+        HandoffReason = HandoffReason.NoAvailability, UnknownStreak = 0, Language = lang,
+        Plan = OutboundPlan.Of(new TextMessage(BotMessages.Get("no_availability", lang))),
+        Events = new TransitionEvent[]
+        {
+            new(ConversationEventType.StateTransition, turn.CurrentState.ToString(), ConversationState.Handoff.ToString()),
+            new(ConversationEventType.Handoff, Detail: HandoffReason.NoAvailability.ToString()),
+        },
+    };
 
     private TransitionResult Welcome(ConversationTurn turn, string lang)
         => Transition(turn, lang, ConversationState.AwaitingService, 0, null,
@@ -143,14 +308,10 @@ public sealed class ConversationStateMachine
         var streak = turn.UnknownStreak + 1;
         if (streak >= 2)
         {
-            // H4: two unknowns in a row -> handoff.
             return new TransitionResult
             {
-                State = ConversationState.Handoff,
-                Status = ConversationStatus.Handoff,
-                HandoffReason = HandoffReason.UnknownTwice,
-                UnknownStreak = 0,
-                Language = lang,
+                State = ConversationState.Handoff, Status = ConversationStatus.Handoff,
+                HandoffReason = HandoffReason.UnknownTwice, UnknownStreak = 0, Language = lang,
                 Plan = OutboundPlan.Of(new TextMessage(BotMessages.Get("handoff_notice", lang))),
                 Events = new TransitionEvent[]
                 {
@@ -169,11 +330,8 @@ public sealed class ConversationStateMachine
 
         return new TransitionResult
         {
-            State = ConversationState.AwaitingService,
-            Status = ConversationStatus.Bot,
-            UnknownStreak = streak,
-            Language = lang,
-            Plan = OutboundPlan.Of(new ButtonMessage(null, BotMessages.Get("unknown_first", lang), null, buttons)),
+            State = ConversationState.AwaitingService, Status = ConversationStatus.Bot, UnknownStreak = streak,
+            Language = lang, Plan = OutboundPlan.Of(new ButtonMessage(null, BotMessages.Get("unknown_first", lang), null, buttons)),
             Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: "unknown") },
         };
     }
@@ -182,14 +340,11 @@ public sealed class ConversationStateMachine
     {
         OutboundMessage message = turn.NearestAppointment is null
             ? new TextMessage(BotMessages.Get("my_appointment_none", lang))
-            : new TextMessage(BotMessages.Get("my_appointment_found", lang)); // filled by later sessions once bookings exist
+            : new TextMessage(BotMessages.Get("my_appointment_found", lang));
 
         return new TransitionResult
         {
-            State = turn.CurrentState,
-            Status = ConversationStatus.Bot,
-            UnknownStreak = 0,
-            Language = lang,
+            State = turn.CurrentState, Status = ConversationStatus.Bot, UnknownStreak = 0, Language = lang,
             Plan = OutboundPlan.Of(message),
             Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: "my_appointment") },
         };
@@ -200,12 +355,8 @@ public sealed class ConversationStateMachine
         var body = BotMessages.Get(messageKey, lang).Replace("{phone_display}", turn.Clinic.PhoneDisplay);
         return new TransitionResult
         {
-            State = ConversationState.Handoff,
-            Status = ConversationStatus.Handoff,
-            HandoffReason = reason,
-            UnknownStreak = 0,
-            Language = lang,
-            Plan = OutboundPlan.Of(new TextMessage(body)),
+            State = ConversationState.Handoff, Status = ConversationStatus.Handoff, HandoffReason = reason,
+            UnknownStreak = 0, Language = lang, Plan = OutboundPlan.Of(new TextMessage(body)),
             Events = new TransitionEvent[]
             {
                 new(ConversationEventType.StateTransition, turn.CurrentState.ToString(), ConversationState.Handoff.ToString()),
@@ -228,25 +379,19 @@ public sealed class ConversationStateMachine
 
         return new TransitionResult
         {
-            State = to,
-            Status = ConversationStatus.Bot,
-            UnknownStreak = streak,
-            PendingServiceId = pendingServiceId,
-            Language = lang,
-            Plan = plan,
-            Events = events,
+            State = to, Status = ConversationStatus.Bot, UnknownStreak = streak, PendingServiceId = pendingServiceId,
+            Language = lang, Plan = plan, Events = events,
         };
     }
 
     private static TransitionResult Keep(ConversationTurn turn, string lang, OutboundPlan plan) => new()
     {
-        State = turn.CurrentState,
-        Status = ConversationStatus.Bot,
-        UnknownStreak = turn.UnknownStreak,
-        Language = lang,
-        Plan = plan,
-        Events = Array.Empty<TransitionEvent>(),
+        State = turn.CurrentState, Status = ConversationStatus.Bot, UnknownStreak = turn.UnknownStreak,
+        Language = lang, Plan = plan, Events = Array.Empty<TransitionEvent>(),
     };
+
+    private static Service? FindPending(ConversationTurn turn)
+        => turn.PendingServiceId is { } id ? turn.Services.FirstOrDefault(s => s.Id == id) : null;
 
     private static ListMessage ServicesList(ConversationTurn turn, string lang)
     {
@@ -297,7 +442,6 @@ public sealed class ConversationStateMachine
         MessageType.Image or MessageType.Audio or MessageType.Video or
         MessageType.Document or MessageType.Location;
 
-    // Arabic-Indic digits in Arabic, Latin in English (CONVERSATION_SPEC.md 1.7).
     private static string Num(int value, string lang)
     {
         var latin = value.ToString(System.Globalization.CultureInfo.InvariantCulture);

@@ -22,6 +22,10 @@ public sealed record TransitionResult
     public HandoffReason? HandoffReason { get; init; }
     public required int UnknownStreak { get; init; }
     public Guid? PendingServiceId { get; init; }
+
+    /// <summary>Non-null means "replace conversations.offered_slots with this" (and SlotRound).</summary>
+    public IReadOnlyList<OfferedSlot>? OfferedSlots { get; init; }
+    public int SlotRound { get; init; }
     public required string Language { get; init; }
     public required OutboundPlan Plan { get; init; }
     public required IReadOnlyList<TransitionEvent> Events { get; init; }

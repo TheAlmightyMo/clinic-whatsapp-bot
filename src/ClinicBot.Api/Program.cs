@@ -1,4 +1,5 @@
 using ClinicBot.Api.BackgroundServices;
+using ClinicBot.Domain.Booking;
 using ClinicBot.Domain.Conversation;
 using ClinicBot.Domain.Messaging;
 using ClinicBot.Infrastructure;
@@ -43,6 +44,7 @@ builder.Services.AddSingleton<KeyedAsyncLock>();
 
 // Conversation brain (CONVERSATION_SPEC.md). The sender is a stub until Session 3.
 builder.Services.AddSingleton<IIntentInterpreter, RuleBasedIntentInterpreter>();
+builder.Services.AddSingleton<SlotService>();
 builder.Services.AddSingleton<ConversationStateMachine>();
 builder.Services.AddSingleton<IWhatsAppSender, LoggingWhatsAppSender>();
 

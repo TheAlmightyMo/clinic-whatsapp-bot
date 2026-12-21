@@ -1,4 +1,5 @@
 using System.Text.Json;
+using ClinicBot.Domain.Booking;
 using ClinicBot.Domain.Common;
 using ClinicBot.Domain.Conversation;
 using ClinicBot.Domain.Entities;
@@ -152,9 +153,22 @@ public sealed class InboundProcessor
         var intent = await _interpreter.InterpretAsync(
             new InterpretRequest(message.Text ?? string.Empty, message.ReplyId, language, conversation.State, keywords), ct);
 
+        var workingHours = await _db.WorkingHours.Where(w => w.ClinicId == clinic.Id).ToListAsync(ct);
+        var booked = await _db.Appointments
+            .Where(a => a.ClinicId == clinic.Id && a.Status == AppointmentStatus.Booked && a.StartsAt >= now)
+            .Select(a => new BookedSlot(a.StartsAt, a.EndsAt))
+            .ToListAsync(ct);
+
         var turn = new ConversationTurn(
             conversation.State, conversation.Language, conversation.UnknownStreak,
-            message.Type, intent, language, services, clinic);
+            message.Type, intent, language, services, clinic,
+            ReplyId: message.ReplyId,
+            PendingServiceId: conversation.PendingServiceId,
+            WorkingHours: workingHours,
+            BookedSlots: booked,
+            NowUtc: DateTimeOffset.UtcNow,
+            SlotRound: conversation.SlotRound,
+            OfferedSlots: ParseOfferedSlots(conversation.OfferedSlots));
 
         var result = _stateMachine.Handle(turn);
 
@@ -174,6 +188,12 @@ public sealed class InboundProcessor
 
         conversation.Language = result.Language;
         conversation.UpdatedAt = now;
+
+        if (result.OfferedSlots is not null)
+        {
+            conversation.OfferedSlots = JsonSerializer.Serialize(result.OfferedSlots);
+            conversation.SlotRound = result.SlotRound;
+        }
 
         foreach (var evt in result.Events)
         {
@@ -231,4 +251,21 @@ public sealed class InboundProcessor
 
     private static string? Detail(string? detail)
         => detail is null ? null : JsonSerializer.Serialize(new { detail });
+
+    private static IReadOnlyList<OfferedSlot>? ParseOfferedSlots(string? json)
+    {
+        if (string.IsNullOrEmpty(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<List<OfferedSlot>>(json);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 }
