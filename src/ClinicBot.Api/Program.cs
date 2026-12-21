@@ -1,4 +1,6 @@
 using ClinicBot.Api.BackgroundServices;
+using ClinicBot.Domain.Conversation;
+using ClinicBot.Domain.Messaging;
 using ClinicBot.Infrastructure;
 using ClinicBot.Infrastructure.Persistence;
 using ClinicBot.Infrastructure.Queue;
@@ -38,6 +40,12 @@ builder.Services.Configure<BotOptions>(builder.Configuration.GetSection(BotOptio
 // per-sender lock, and a background worker that persists each message.
 builder.Services.AddSingleton<IInboundQueue, InboundQueue>();
 builder.Services.AddSingleton<KeyedAsyncLock>();
+
+// Conversation brain (CONVERSATION_SPEC.md). The sender is a stub until Session 3.
+builder.Services.AddSingleton<IIntentInterpreter, RuleBasedIntentInterpreter>();
+builder.Services.AddSingleton<ConversationStateMachine>();
+builder.Services.AddSingleton<IWhatsAppSender, LoggingWhatsAppSender>();
+
 builder.Services.AddScoped<InboundProcessor>();
 builder.Services.AddHostedService<InboundWorker>();
 

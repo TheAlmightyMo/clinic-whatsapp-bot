@@ -1,6 +1,9 @@
+using System.Text.Json;
 using ClinicBot.Domain.Common;
+using ClinicBot.Domain.Conversation;
 using ClinicBot.Domain.Entities;
 using ClinicBot.Domain.Enums;
+using ClinicBot.Domain.Messaging;
 using ClinicBot.Infrastructure.Persistence;
 using ClinicBot.Infrastructure.WhatsApp;
 using Microsoft.EntityFrameworkCore;
@@ -10,27 +13,38 @@ using Microsoft.Extensions.Options;
 namespace ClinicBot.Infrastructure.Queue;
 
 /// <summary>
-/// Persists one inbound message (ARCHITECTURE.md section 3 step 7): find/create
-/// the patient (keyed on user_id) and the open conversation, store the message
-/// idempotently on wa_message_id, and bump the timestamps. Session 4 only — NO
-/// conversation logic and NO reply; the bot stays silent.
+/// Persists one inbound message (ARCHITECTURE.md section 3 step 7) and, for a bot
+/// conversation, runs it through the <see cref="ConversationStateMachine"/>:
+/// interpret, transition, log conversation_events, and send the planned reply via
+/// <see cref="IWhatsAppSender"/>. Idempotent on wa_message_id, so a re-delivered
+/// webhook never produces a second reply. A handoff conversation stores the inbound
+/// message and stays silent.
 /// </summary>
 public sealed class InboundProcessor
 {
     private readonly AppDbContext _db;
     private readonly string? _clinicSlug;
     private readonly string? _phoneNumberId;
+    private readonly IIntentInterpreter _interpreter;
+    private readonly ConversationStateMachine _stateMachine;
+    private readonly IWhatsAppSender _sender;
     private readonly ILogger<InboundProcessor> _logger;
 
     public InboundProcessor(
         AppDbContext db,
         IOptions<BotOptions> bot,
         IOptions<WhatsAppOptions> whatsApp,
+        IIntentInterpreter interpreter,
+        ConversationStateMachine stateMachine,
+        IWhatsAppSender sender,
         ILogger<InboundProcessor> logger)
     {
         _db = db;
         _clinicSlug = bot.Value.ClinicSlug;
         _phoneNumberId = whatsApp.Value.PhoneNumberId;
+        _interpreter = interpreter;
+        _stateMachine = stateMachine;
+        _sender = sender;
         _logger = logger;
     }
 
@@ -53,19 +67,14 @@ public sealed class InboundProcessor
 
         var patient = await _db.Patients
             .FirstOrDefaultAsync(p => p.ClinicId == clinic.Id && p.UserId == message.UserId, ct);
+        var patientIsNew = patient is null;
         if (patient is null)
         {
             patient = new Patient
             {
-                Id = UuidV7.NewGuid(),
-                ClinicId = clinic.Id,
-                UserId = message.UserId,
-                WaId = message.WaId,
-                Username = message.Username,
-                ProfileName = message.ProfileName,
-                PreferredLanguage = "ar",
-                FirstSeenAt = now,
-                LastSeenAt = now,
+                Id = UuidV7.NewGuid(), ClinicId = clinic.Id, UserId = message.UserId,
+                WaId = message.WaId, Username = message.Username, ProfileName = message.ProfileName,
+                PreferredLanguage = "ar", FirstSeenAt = now, LastSeenAt = now,
             };
             _db.Patients.Add(patient);
         }
@@ -83,15 +92,9 @@ public sealed class InboundProcessor
         {
             conversation = new Conversation
             {
-                Id = UuidV7.NewGuid(),
-                ClinicId = clinic.Id,
-                PatientId = patient.Id,
-                State = ConversationState.New,
-                Language = "ar",
-                Status = ConversationStatus.Bot,
-                LastInboundAt = now,
-                CreatedAt = now,
-                UpdatedAt = now,
+                Id = UuidV7.NewGuid(), ClinicId = clinic.Id, PatientId = patient.Id,
+                State = ConversationState.New, Language = "ar", Status = ConversationStatus.Bot,
+                LastInboundAt = now, CreatedAt = now, UpdatedAt = now,
             };
             _db.Conversations.Add(conversation);
         }
@@ -101,33 +104,131 @@ public sealed class InboundProcessor
             conversation.UpdatedAt = now;
         }
 
-        // Idempotency (CONSTITUTION art. 5): one row per wa_message_id.
-        var alreadyStored = await _db.Messages.AnyAsync(m => m.WaMessageId == message.WaMessageId, ct);
-        if (!alreadyStored)
+        // Idempotency (CONSTITUTION art. 5): a re-delivered message is stored once
+        // and never replied to twice.
+        if (await _db.Messages.AnyAsync(m => m.WaMessageId == message.WaMessageId, ct))
         {
-            _db.Messages.Add(new Message
+            await SaveAsync(ct);
+            return;
+        }
+
+        var language = LanguageDetector.Detect(message.Text, conversation.Language);
+        if (patientIsNew)
+        {
+            patient.PreferredLanguage = language; // first message decides (section 2)
+        }
+
+        _db.Messages.Add(new Message
+        {
+            Id = UuidV7.NewGuid(), ConversationId = conversation.Id, Direction = MessageDirection.In,
+            WaMessageId = message.WaMessageId, Type = message.Type, Body = message.Text,
+            Payload = message.RawPayload, DeliveryStatus = DeliveryStatus.Delivered, SentBy = SentBy.Bot,
+            CreatedAt = now,
+        });
+
+        // A conversation in handoff stores the message and stays silent (section 3.2).
+        if (conversation.Status == ConversationStatus.Bot)
+        {
+            await RunBotAsync(conversation, patient, clinic, message, language, now, ct);
+        }
+        else
+        {
+            conversation.Language = language;
+        }
+
+        await SaveAsync(ct);
+    }
+
+    private async Task RunBotAsync(
+        Conversation conversation, Patient patient, Clinic clinic,
+        InboundMessage message, string language, DateTime now, CancellationToken ct)
+    {
+        var services = await _db.Services
+            .Where(s => s.ClinicId == clinic.Id && s.IsActive)
+            .OrderBy(s => s.SortOrder)
+            .ToListAsync(ct);
+
+        var keywords = services.Select(s => new ServiceKeyword(s.Code, s.NameAr, s.NameEn)).ToList();
+        var intent = await _interpreter.InterpretAsync(
+            new InterpretRequest(message.Text ?? string.Empty, message.ReplyId, language, conversation.State, keywords), ct);
+
+        var turn = new ConversationTurn(
+            conversation.State, conversation.Language, conversation.UnknownStreak,
+            message.Type, intent, language, services, clinic);
+
+        var result = _stateMachine.Handle(turn);
+
+        conversation.State = result.State;
+        conversation.Status = result.Status;
+        conversation.HandoffReason = result.HandoffReason;
+        if (result.HandoffReason is not null)
+        {
+            conversation.HandoffAt = now;
+        }
+
+        conversation.UnknownStreak = result.UnknownStreak;
+        if (result.PendingServiceId is not null)
+        {
+            conversation.PendingServiceId = result.PendingServiceId;
+        }
+
+        conversation.Language = result.Language;
+        conversation.UpdatedAt = now;
+
+        foreach (var evt in result.Events)
+        {
+            _db.ConversationEvents.Add(new ConversationEvent
             {
-                Id = UuidV7.NewGuid(),
-                ConversationId = conversation.Id,
-                Direction = MessageDirection.In,
-                WaMessageId = message.WaMessageId,
-                Type = message.Type,
-                Body = message.Text,
-                Payload = message.RawPayload,
-                DeliveryStatus = DeliveryStatus.Delivered,
-                SentBy = SentBy.Bot,
-                CreatedAt = now,
+                Id = UuidV7.NewGuid(), ConversationId = conversation.Id, Type = evt.Type,
+                FromState = evt.FromState, ToState = evt.ToState, Detail = Detail(evt.Detail), CreatedAt = now,
             });
         }
 
+        foreach (var outbound in result.Plan.Messages)
+        {
+            var (type, body) = Render(outbound);
+            var stored = new Message
+            {
+                Id = UuidV7.NewGuid(), ConversationId = conversation.Id, Direction = MessageDirection.Out,
+                Type = type, Body = body, DeliveryStatus = DeliveryStatus.Queued, SentBy = SentBy.Bot, CreatedAt = now,
+            };
+            _db.Messages.Add(stored);
+
+            var send = await _sender.SendAsync(patient.UserId, patient.WaId, outbound, ct);
+            if (send.Success)
+            {
+                stored.WaMessageId = send.WaMessageId;
+                stored.DeliveryStatus = DeliveryStatus.Sent;
+                conversation.LastOutboundAt = now;
+            }
+            else
+            {
+                stored.DeliveryStatus = DeliveryStatus.Failed;
+                stored.ErrorCode = send.ErrorCode;
+            }
+        }
+    }
+
+    private async Task SaveAsync(CancellationToken ct)
+    {
         try
         {
             await _db.SaveChangesAsync(ct);
         }
         catch (DbUpdateException ex)
         {
-            // A concurrent/duplicate delivery lost the race on a unique index.
             _logger.LogInformation(ex, "Duplicate inbound ignored on unique constraint");
         }
     }
+
+    private static (MessageType Type, string Body) Render(OutboundMessage message) => message switch
+    {
+        TextMessage t => (MessageType.Text, t.Body),
+        ButtonMessage b => (MessageType.Interactive, b.Body),
+        ListMessage l => (MessageType.Interactive, l.Body),
+        _ => (MessageType.Text, string.Empty),
+    };
+
+    private static string? Detail(string? detail)
+        => detail is null ? null : JsonSerializer.Serialize(new { detail });
 }

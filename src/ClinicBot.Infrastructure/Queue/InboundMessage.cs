@@ -20,6 +20,9 @@ public sealed record InboundMessage
     /// <summary>Visible text (text body, or an interactive reply's title); null for media.</summary>
     public string? Text { get; init; }
 
+    /// <summary>Button/list reply id (e.g. svc:cleaning, book:now); null for free text.</summary>
+    public string? ReplyId { get; init; }
+
     /// <summary>The raw message JSON object, stored in messages.payload (jsonb).</summary>
     public required string RawPayload { get; init; }
     public DateTimeOffset Timestamp { get; init; }

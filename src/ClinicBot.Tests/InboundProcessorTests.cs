@@ -1,6 +1,7 @@
 using System.Text.Json;
 using ClinicBot.Domain.Entities;
 using ClinicBot.Domain.Enums;
+using ClinicBot.Domain.Conversation;
 using ClinicBot.Infrastructure;
 using ClinicBot.Infrastructure.Persistence;
 using ClinicBot.Infrastructure.Queue;
@@ -57,6 +58,9 @@ public class InboundProcessorTests
             db,
             Options.Create(new BotOptions { ClinicSlug = Slug }),
             Options.Create(new WhatsAppOptions { PhoneNumberId = PhoneId }),
+            new RuleBasedIntentInterpreter(),
+            new ConversationStateMachine(),
+            new LoggingWhatsAppSender(NullLogger<LoggingWhatsAppSender>.Instance),
             NullLogger<InboundProcessor>.Instance);
 
     [Fact]
@@ -92,8 +96,12 @@ public class InboundProcessorTests
         Assert.Equal("Proc_Tester", patient.Username);
 
         var conversation = await db.Conversations.FirstAsync(c => c.ClinicId == clinic.Id);
-        Assert.Equal(ConversationState.New, conversation.State);
+        Assert.Equal(ConversationState.AwaitingService, conversation.State); // T1 ran
         Assert.Equal(ConversationStatus.Bot, conversation.Status);
+
+        // The bot replied once; the duplicate delivery did not add a second reply.
+        Assert.Equal(1, await db.Messages.CountAsync(
+            m => m.ConversationId == conversation.Id && m.Direction == MessageDirection.Out));
 
         await tx.RollbackAsync();
     }

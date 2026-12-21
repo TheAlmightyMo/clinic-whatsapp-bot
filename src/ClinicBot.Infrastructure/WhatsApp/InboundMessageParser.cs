@@ -133,7 +133,7 @@ public static class InboundMessageParser
 
         var typeString = GetString(message, "type") ?? "unknown";
         var type = MapType(typeString);
-        var text = ExtractText(message, type);
+        var (text, replyId) = ExtractTextAndReplyId(message, type);
 
         var timestamp = ParseTimestamp(GetString(message, "timestamp"));
 
@@ -147,6 +147,7 @@ public static class InboundMessageParser
             WaMessageId = idEl.GetString()!,
             Type = type,
             Text = text,
+            ReplyId = replyId,
             RawPayload = message.GetRawText(),
             Timestamp = timestamp,
         };
@@ -172,13 +173,13 @@ public static class InboundMessageParser
         return first;
     }
 
-    private static string? ExtractText(JsonElement message, MessageType type)
+    private static (string? Text, string? ReplyId) ExtractTextAndReplyId(JsonElement message, MessageType type)
     {
         if (type == MessageType.Text
             && message.TryGetProperty("text", out var t)
             && t.ValueKind == JsonValueKind.Object)
         {
-            return GetString(t, "body");
+            return (GetString(t, "body"), null);
         }
 
         if (type == MessageType.Interactive
@@ -187,16 +188,16 @@ public static class InboundMessageParser
         {
             if (it.TryGetProperty("button_reply", out var br) && br.ValueKind == JsonValueKind.Object)
             {
-                return GetString(br, "title");
+                return (GetString(br, "title"), GetString(br, "id"));
             }
 
             if (it.TryGetProperty("list_reply", out var lr) && lr.ValueKind == JsonValueKind.Object)
             {
-                return GetString(lr, "title");
+                return (GetString(lr, "title"), GetString(lr, "id"));
             }
         }
 
-        return null;
+        return (null, null);
     }
 
     private static MessageType MapType(string type) => type switch
