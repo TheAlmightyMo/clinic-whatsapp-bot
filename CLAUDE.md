@@ -1,0 +1,21 @@
+# clinic-whatsapp-bot
+
+A two-day demo: a WhatsApp booking bot for a fictional dental clinic in Dubai.
+The spec files in the repo root are the source of truth. Never edit them and
+never invent endpoints, tables or columns they do not contain. If something is
+missing, or two files disagree, stop and ask.
+
+Read order: SRS.md, CONSTITUTION.md, ARCHITECTURE.md, DATA_MODEL.md,
+API_CONTRACT.md, CONVERSATION_SPEC.md, DEMO_SCRIPT.md.
+
+Rules that cannot be broken:
+- Official WhatsApp Cloud API only. No Baileys, whatsapp-web.js or browser automation.
+- No secret in code, config, commits or chat. dotnet user-secrets and env vars only.
+- Every outbound message goes through IWhatsAppSender.
+- The webhook verifies, logs, queues and returns 200. Nothing else, never an error.
+- State changes happen only inside ConversationStateMachine, and are logged.
+- UTC in the database, clinic timezone only in presentation, never DateTime.Now.
+- Patient-facing text lives only in BotMessages (ar/en).
+- No medical advice: hand off to the team.
+- Code, comments and identifiers in English. Package versions pinned.
+- dotnet build and dotnet test green before any commit.

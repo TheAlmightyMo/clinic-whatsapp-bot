@@ -1,0 +1,14 @@
+# Secrets (CONSTITUTION art. 2)
+appsettings.*.local.json
+*.key.json
+secrets/
+service-account*.json
+.env
+
+# .NET / Angular build output
+bin/
+obj/
+.vs/
+node_modules/
+dist/
+.angular/
