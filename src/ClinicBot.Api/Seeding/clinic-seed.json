@@ -11,7 +11,7 @@
     "slotMinutes": 30,
     "bookingHorizonDays": 7,
     "minLeadMinutes": 120,
-    "reminderOffsetMinutes": 1440,
+    "reminderOffsetMinutes": 2,
     "isDemo": true
   },
   "services": [
