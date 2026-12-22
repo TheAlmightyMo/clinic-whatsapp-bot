@@ -444,11 +444,12 @@ public sealed class ConversationStateMachine
                 }
 
                 // Naming a different service changes the booking, so the accepted time no
-                // longer applies: switch and offer that service's slots.
+                // longer applies. Switch without asking again — that is already clear —
+                // but say plainly that the time must be re-chosen, never drop it quietly.
                 if (NamedInIntent(turn) is { } other && other.Id != turn.PendingServiceId
                     && turn.WorkingHours is not null)
                 {
-                    return OfferSlotsFor(turn, lang, other);
+                    return OfferSlotsFor(turn, lang, other, "service_switched");
                 }
 
                 // A message naming a day and/or a time is a request to move the time, not
@@ -514,6 +515,14 @@ public sealed class ConversationStateMachine
             Booking = new BookingRequest(
                 service.Id, chosen.StartUtc, chosen.StartUtc.AddMinutes(service.DurationMinutes),
                 service.PriceAmount, turn.Clinic.Currency),
+            // The caller fills BookingNumber once the database assigns one.
+            Facts = new ReplyFacts(
+                "booking_confirmed", Name(service, lang), service.PriceAmount, turn.Clinic.Currency,
+                service.DurationMinutes,
+                SlotLabel: lang == "en" ? chosen.LabelEn : chosen.LabelAr,
+                PatientName: turn.PatientName,
+                Address: lang == "en" ? turn.Clinic.AddressEn : turn.Clinic.AddressAr,
+                OtherServiceNames: OtherNames(turn, service, lang)),
             Plan = new OutboundPlan(messages),
             Events = new TransitionEvent[]
             {
@@ -693,7 +702,7 @@ public sealed class ConversationStateMachine
 
         return slots.Count == 0
             ? HandoffNoAvailability(turn, lang)
-            : SlotsOffer(turn, lang, slots, 0, headerKey ?? "slots_offer_body", service.Id);
+            : SlotsOffer(turn, lang, slots, 0, headerKey ?? "slots_offer_body", service);
     }
 
     private static OfferedSlot ToOffered(SlotOption s)
@@ -701,12 +710,15 @@ public sealed class ConversationStateMachine
 
     private static TransitionResult SlotsOffer(
         ConversationTurn turn, string lang, IReadOnlyList<SlotOption> slots, int round = 0,
-        string headerKey = "slots_offer_body", Guid? pendingServiceId = null)
+        string headerKey = "slots_offer_body", Service? service = null)
     {
-        // {slot} in the header names the nearest real offer (e.g. "the time you asked for
-        // isn't available, the nearest is X"), so a substitution is never silent.
+        var pendingServiceId = service?.Id;
+
+        // {slot} names the nearest real offer and {name} the service, so a substitution
+        // or a switch is always stated, never silent.
         var headerText = BotMessages.Get(headerKey, lang).Split('\n')[0]
-            .Replace("{slot}", lang == "en" ? slots[0].LabelEn : slots[0].LabelAr);
+            .Replace("{slot}", lang == "en" ? slots[0].LabelEn : slots[0].LabelAr)
+            .Replace("{name}", service is null ? string.Empty : Name(service, lang));
         var body = new StringBuilder((round == 0 ? NamePrefix(turn, lang) : string.Empty) + headerText);
         var buttons = new List<ReplyButton>();
         var offered = new List<OfferedSlot>();
@@ -728,6 +740,12 @@ public sealed class ConversationStateMachine
             SlotRound = round,
             Language = lang,
             Plan = OutboundPlan.Of(new ButtonMessage(null, body.ToString(), null, buttons)),
+            Facts = new ReplyFacts(
+                headerKey == "slots_offer_body" ? "slots_offer" : headerKey,
+                service is null ? null : Name(service, lang),
+                SlotLabels: offered.Select(o => lang == "en" ? o.LabelEn : o.LabelAr).ToList(),
+                PatientName: round == 0 ? turn.PatientName : null,
+                OtherServiceNames: service is null ? null : OtherNames(turn, service, lang)),
             Events = new TransitionEvent[]
             {
                 new(ConversationEventType.StateTransition, turn.CurrentState.ToString(), ConversationState.AwaitingSlot.ToString()),
@@ -864,6 +882,13 @@ public sealed class ConversationStateMachine
         {
             State = ConversationState.AwaitingConfirm, Status = ConversationStatus.Bot, UnknownStreak = 0,
             PendingServiceId = service.Id,
+            Facts = new ReplyFacts(
+                "booking_summary", Name(service, lang), service.PriceAmount, turn.Clinic.Currency,
+                service.DurationMinutes,
+                SlotLabel: lang == "en" ? slot.LabelEn : slot.LabelAr,
+                PatientName: turn.PatientName,
+                Address: lang == "en" ? turn.Clinic.AddressEn : turn.Clinic.AddressAr,
+                OtherServiceNames: OtherNames(turn, service, lang)),
             OfferedSlots = new[] { slot }, // remember the chosen slot for the confirm step
             Language = lang,
             Plan = OutboundPlan.Of(new ButtonMessage(null, body, null, buttons)),
@@ -917,9 +942,21 @@ public sealed class ConversationStateMachine
             new ReplyButton("book:team", BotMessages.Get("btn_book_team", lang)),
         };
 
-        return Transition(turn, lang, ConversationState.AwaitingBookIntent, 0, service.Id,
+        var result = Transition(turn, lang, ConversationState.AwaitingBookIntent, 0, service.Id,
             OutboundPlan.Of(new ButtonMessage(name, body, null, buttons)), $"service={service.Code}");
+
+        return result with
+        {
+            Facts = new ReplyFacts(
+                "service_details", name, service.PriceAmount, turn.Clinic.Currency, service.DurationMinutes,
+                PatientName: turn.PatientName, OtherServiceNames: OtherNames(turn, service, lang)),
+        };
     }
+
+    /// <summary>The clinic's other service names — if a composed reply mentions one of
+    /// these it is describing the wrong treatment, so it is discarded.</summary>
+    private static IReadOnlyList<string> OtherNames(ConversationTurn turn, Service service, string lang)
+        => turn.Services.Where(s => s.Id != service.Id).Select(s => Name(s, lang)).ToList();
 
     private TransitionResult Unknown(ConversationTurn turn, string lang)
     {

@@ -44,5 +44,12 @@ public sealed record TransitionResult
     public BookingRequest? Booking { get; init; }
     public required string Language { get; init; }
     public required OutboundPlan Plan { get; init; }
+
+    /// <summary>
+    /// What the reply is allowed to say, for the reply composer. Null means "send the
+    /// BotMessages wording as planned" — the composer only runs where the state machine
+    /// has published facts, and anything it states beyond them is discarded.
+    /// </summary>
+    public ReplyFacts? Facts { get; init; }
     public required IReadOnlyList<TransitionEvent> Events { get; init; }
 }

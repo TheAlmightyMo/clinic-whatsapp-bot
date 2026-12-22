@@ -29,6 +29,7 @@ public sealed class InboundProcessor
     private readonly IIntentInterpreter _interpreter;
     private readonly ConversationStateMachine _stateMachine;
     private readonly IWhatsAppSender _sender;
+    private readonly IReplyComposer _composer;
     private readonly ILogger<InboundProcessor> _logger;
 
     public InboundProcessor(
@@ -38,6 +39,7 @@ public sealed class InboundProcessor
         IIntentInterpreter interpreter,
         ConversationStateMachine stateMachine,
         IWhatsAppSender sender,
+        IReplyComposer composer,
         ILogger<InboundProcessor> logger)
     {
         _db = db;
@@ -46,6 +48,7 @@ public sealed class InboundProcessor
         _interpreter = interpreter;
         _stateMachine = stateMachine;
         _sender = sender;
+        _composer = composer;
         _logger = logger;
     }
 
@@ -283,10 +286,29 @@ public sealed class InboundProcessor
             .Select(m => m.Body)
             .FirstOrDefaultAsync(ct);
 
+        // What the reply is allowed to say. The composer may reword these facts and
+        // nothing else; an unfaithful result is discarded for the BotMessages wording.
+        var facts = result.Facts;
+        if (facts is not null && bookingNumber is not null)
+        {
+            facts = facts with { BookingNumber = bookingNumber };
+        }
+
         foreach (var planned in result.Plan.Messages)
         {
             var outbound = bookingNumber is null ? planned : WithBookingNumber(planned, bookingNumber);
             var (type, body) = Render(outbound);
+
+            if (facts is not null && !string.IsNullOrEmpty(body))
+            {
+                var composed = await _composer.ComposeAsync(facts, body, result.Language, ct);
+                if (composed is not null)
+                {
+                    outbound = WithBody(outbound, composed);
+                    body = composed;
+                }
+            }
+
             if (!string.IsNullOrEmpty(body) && body == lastOutboundBody)
             {
                 _logger.LogInformation("Suppressed a duplicate outbound message (same as the previous one)");
@@ -373,6 +395,14 @@ public sealed class InboundProcessor
     private static OutboundMessage WithBookingNumber(OutboundMessage message, string bookingNumber) => message switch
     {
         TextMessage t => t with { Body = t.Body.Replace("{booking_number}", bookingNumber) },
+        _ => message,
+    };
+
+    private static OutboundMessage WithBody(OutboundMessage message, string body) => message switch
+    {
+        TextMessage t => t with { Body = body },
+        ButtonMessage b => b with { Body = body },
+        ListMessage l => l with { Body = body },
         _ => message,
     };
 

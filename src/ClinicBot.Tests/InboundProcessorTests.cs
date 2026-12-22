@@ -2,6 +2,7 @@ using System.Text.Json;
 using ClinicBot.Domain.Entities;
 using ClinicBot.Domain.Enums;
 using ClinicBot.Domain.Conversation;
+using ClinicBot.Domain.Messaging;
 using ClinicBot.Infrastructure;
 using ClinicBot.Infrastructure.Persistence;
 using ClinicBot.Infrastructure.Queue;
@@ -53,7 +54,16 @@ public class InboundProcessorTests
         Timestamp = DateTimeOffset.UtcNow,
     };
 
-    private static InboundProcessor Processor(AppDbContext db)
+    private sealed class StubComposer : IReplyComposer
+    {
+        private readonly string? _text;
+        public StubComposer(string? text) => _text = text;
+
+        public Task<string?> ComposeAsync(ReplyFacts facts, string fallback, string language, CancellationToken ct = default)
+            => Task.FromResult(_text);
+    }
+
+    private static InboundProcessor Processor(AppDbContext db, IReplyComposer? composer = null)
         => new(
             db,
             Options.Create(new BotOptions { ClinicSlug = Slug }),
@@ -61,6 +71,7 @@ public class InboundProcessorTests
             new RuleBasedIntentInterpreter(),
             new ConversationStateMachine(new ClinicBot.Domain.Booking.SlotService()),
             new LoggingWhatsAppSender(NullLogger<LoggingWhatsAppSender>.Instance),
+            composer ?? new NullReplyComposer(), // default: the specified wording, verbatim
             NullLogger<InboundProcessor>.Instance);
 
     [Fact]
@@ -196,6 +207,65 @@ public class InboundProcessorTests
         Assert.True(await db.Messages.AnyAsync(m =>
             m.ConversationId == conversation.Id && m.Direction == MessageDirection.Out &&
             m.Body!.Contains("أقرب موعد") && m.Body.Contains(appointment.BookingNumber)));
+
+        await tx.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task A_composed_reply_replaces_the_botmessages_wording_on_the_wire()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return; // local DB not configured — skip
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+
+        var clinic = new Clinic
+        {
+            Id = Guid.NewGuid(), Slug = Slug, NameAr = "ع", NameEn = "C", Timezone = "Asia/Dubai",
+            Currency = "AED", PhoneDisplay = "+000", AddressAr = "دبي", AddressEn = "Dubai",
+            SlotMinutes = 30, BookingHorizonDays = 7, MinLeadMinutes = 120, ReminderOffsetMinutes = 2,
+            IsDemo = true, CreatedAt = DateTime.UtcNow,
+        };
+        db.Clinics.Add(clinic);
+
+        var service = new Service
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, Code = "cleaning", NameAr = "تنظيف", NameEn = "Cleaning",
+            DescriptionAr = "x", DescriptionEn = "x", DurationMinutes = 30, PriceAmount = 250m,
+            IsActive = true, SortOrder = 1, CreatedAt = DateTime.UtcNow,
+        };
+        db.Services.Add(service);
+
+        var patient = new Patient
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, UserId = "EG.PROC.TEST", WaId = "201234567890",
+            Username = "Proc_Tester", PreferredLanguage = "ar", FirstSeenAt = DateTime.UtcNow, LastSeenAt = DateTime.UtcNow,
+        };
+        db.Patients.Add(patient);
+
+        var startUtc = DateTime.SpecifyKind(DateTime.UtcNow.Date.AddDays(2).AddHours(8), DateTimeKind.Utc);
+        var chosen = new[] { new OfferedSlot(startUtc, "السبت ١٠:٠٠", "Sat 10:00", "السبت ١٠:٠٠", "Sat 10:00") };
+        var conversation = new Conversation
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, PatientId = patient.Id,
+            State = ConversationState.AwaitingConfirm, Language = "ar", Status = ConversationStatus.Bot,
+            PendingServiceId = service.Id, OfferedSlots = JsonSerializer.Serialize(chosen),
+            CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        db.Conversations.Add(conversation);
+        await db.SaveChangesAsync();
+
+        const string Composed = "تمام، الحجز اتأكد.";
+        await Processor(db, new StubComposer(Composed)).ProcessAsync(ButtonReply("book:confirm", "wamid.COMPOSE"));
+
+        var sent = await db.Messages
+            .Where(m => m.ConversationId == conversation.Id && m.Direction == MessageDirection.Out)
+            .OrderBy(m => m.CreatedAt).Select(m => m.Body).FirstAsync();
+        Assert.Equal(Composed, sent);
+
+        // The booking itself is unaffected by the wording.
+        Assert.Equal(1, await db.Appointments.CountAsync(a => a.ClinicId == clinic.Id));
 
         await tx.RollbackAsync();
     }

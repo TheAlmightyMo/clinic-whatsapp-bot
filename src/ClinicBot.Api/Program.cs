@@ -83,10 +83,24 @@ if (useLlm && !string.IsNullOrWhiteSpace(llmApiKey))
 
     builder.Services.AddScoped<IIntentInterpreter, LlmIntentInterpreter>();
     interpreterDescription = $"LLM (rules first, {provider}, model={llmModel})";
+
+    // The reply composer writes the wording from the state machine's facts, and anything
+    // unfaithful to them is discarded for the BotMessages text. Llm:Compose=false turns
+    // it off and the specified wording is sent verbatim.
+    if (builder.Configuration.GetValue($"{LlmOptions.SectionName}:Compose", true))
+    {
+        builder.Services.AddScoped<IReplyComposer, LlmReplyComposer>();
+        interpreterDescription += " + composer";
+    }
+    else
+    {
+        builder.Services.AddSingleton<IReplyComposer, NullReplyComposer>();
+    }
 }
 else
 {
     builder.Services.AddSingleton<IIntentInterpreter, RuleBasedIntentInterpreter>();
+    builder.Services.AddSingleton<IReplyComposer, NullReplyComposer>();
     if (useLlm)
     {
         interpreterDescription = "rules (Bot:Interpreter selects an LLM but Llm:ApiKey is not set)";

@@ -140,6 +140,12 @@ public static class BotMessages
         ["book_intent_options"] = new(
             "معلش، مش واضح. تحب تحجز {name}، ولا تشوف خدمة تانية؟",
             "Sorry, I didn't catch that. Book {name}, or see another service?"),
+        // The patient named another service after accepting a time. Switch, but say
+        // plainly that the time belonged to the other service and must be re-chosen —
+        // never drop it silently.
+        ["service_switched"] = new(
+            "تمام، غيّرنا لـ {name}. الوقت اللي اخترته كان للخدمة التانية، فمحتاجين نختار وقت جديد:",
+            "Switched to {name}. The time you picked was for the other service, so we need to choose a new one:"),
         // Slot step, unrecognized input: guide without re-sending the identical list.
         ["pick_a_slot"] = new(
             "معلش، مش فاهم. اختر موعد من دول، أو اكتب «مواعيد تانية»:",
