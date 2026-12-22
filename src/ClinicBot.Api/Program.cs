@@ -56,13 +56,28 @@ builder.Services.AddSingleton<ProcessedMessageTracker>();
 // matcher; "claude" adds the LLM extractor on top (rules first, LLM only when the
 // rules are not confident) and needs an Llm:ApiKey. With no key it stays on rules.
 builder.Services.Configure<LlmOptions>(builder.Configuration.GetSection(LlmOptions.SectionName));
-var interpreterKind = builder.Configuration[$"{BotOptions.SectionName}:Interpreter"];
+var interpreterKind = (builder.Configuration[$"{BotOptions.SectionName}:Interpreter"] ?? "rules").ToLowerInvariant();
 var llmApiKey = builder.Configuration[$"{LlmOptions.SectionName}:ApiKey"];
-if (string.Equals(interpreterKind, "claude", StringComparison.OrdinalIgnoreCase)
-    && !string.IsNullOrWhiteSpace(llmApiKey))
+var useLlm = interpreterKind is "llm" or "claude" or "gemini";
+if (useLlm && !string.IsNullOrWhiteSpace(llmApiKey))
 {
+    // Provider: an explicit Llm:Provider wins; otherwise infer from the interpreter
+    // keyword ("claude" -> anthropic, "gemini"/"llm" -> gemini). One key slot per run.
+    var provider = (builder.Configuration[$"{LlmOptions.SectionName}:Provider"]
+            ?? (interpreterKind == "claude" ? "anthropic" : "gemini"))
+        .ToLowerInvariant();
     var llmTimeout = builder.Configuration.GetValue($"{LlmOptions.SectionName}:TimeoutSeconds", 20);
-    builder.Services.AddHttpClient<ILlmClient, AnthropicLlmClient>(c => c.Timeout = TimeSpan.FromSeconds(llmTimeout + 5));
+    var clientTimeout = TimeSpan.FromSeconds(llmTimeout + 5);
+
+    if (provider == "anthropic")
+    {
+        builder.Services.AddHttpClient<ILlmClient, AnthropicLlmClient>(c => c.Timeout = clientTimeout);
+    }
+    else
+    {
+        builder.Services.AddHttpClient<ILlmClient, GeminiLlmClient>(c => c.Timeout = clientTimeout);
+    }
+
     builder.Services.AddScoped<IIntentInterpreter, LlmIntentInterpreter>();
 }
 else

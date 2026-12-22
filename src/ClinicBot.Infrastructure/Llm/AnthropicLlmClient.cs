@@ -42,7 +42,7 @@ public sealed class AnthropicLlmClient : ILlmClient
             messages = new[] { new { role = "user", content = user } },
         });
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, _options.BaseUrl)
+        using var request = new HttpRequestMessage(HttpMethod.Post, _options.AnthropicBaseUrl)
         {
             Content = new StringContent(payload, Encoding.UTF8, "application/json"),
         };
