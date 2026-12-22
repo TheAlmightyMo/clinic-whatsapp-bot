@@ -307,6 +307,14 @@ public sealed class InboundProcessor
                     outbound = WithBody(outbound, composed);
                     body = composed;
                 }
+                else
+                {
+                    // Either the model gave nothing (it logs its own failure) or the text
+                    // was unfaithful to the facts and was discarded. Either way the
+                    // approved wording goes out — worth seeing which, while testing.
+                    _logger.LogInformation(
+                        "Reply composer produced nothing usable for {Kind}; sending the approved wording", facts.Kind);
+                }
             }
 
             if (!string.IsNullOrEmpty(body) && body == lastOutboundBody)
