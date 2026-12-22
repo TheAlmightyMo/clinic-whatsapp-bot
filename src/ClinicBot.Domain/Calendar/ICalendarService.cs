@@ -27,4 +27,7 @@ public sealed record CalendarSyncResult(bool Success, string? EventId, string? E
 public interface ICalendarService
 {
     Task<CalendarSyncResult> CreateEventAsync(CalendarEvent calendarEvent, CancellationToken ct = default);
+
+    /// <summary>A light, cached reachability check for /health (ARCHITECTURE.md section 9).</summary>
+    Task<bool> IsHealthyAsync(CancellationToken ct = default);
 }

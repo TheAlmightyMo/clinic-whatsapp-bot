@@ -1,4 +1,5 @@
 using ClinicBot.Api.BackgroundServices;
+using ClinicBot.Api.Dashboard;
 using ClinicBot.Domain.Booking;
 using ClinicBot.Domain.Calendar;
 using ClinicBot.Domain.Conversation;
@@ -88,7 +89,16 @@ builder.Services.AddHostedService<CalendarWorker>();
 
 builder.Services.AddScoped<DemoSeeder>();
 
-builder.Services.AddControllers();
+// Dashboard (API_CONTRACT.md section 5): X-Demo-Key gate, CORS for the dashboard
+// origins only, and raw (un-escaped) Arabic in JSON.
+builder.Services.Configure<DashboardOptions>(builder.Configuration.GetSection(DashboardOptions.SectionName));
+builder.Services.AddCors(options => options.AddPolicy("dashboard", policy => policy
+    .WithOrigins("http://localhost:4200", "http://localhost:5080")
+    .AllowAnyHeader()
+    .AllowAnyMethod()));
+
+builder.Services.AddControllers().AddJsonOptions(o =>
+    o.JsonSerializerOptions.Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping);
 
 var app = builder.Build();
 
@@ -107,6 +117,10 @@ using (var scope = app.Services.CreateScope())
     }
 }
 
+app.UseDefaultFiles();
+app.UseStaticFiles();
+app.UseCors("dashboard");
+app.UseMiddleware<DemoKeyMiddleware>();
 app.MapControllers();
 
 app.Run();

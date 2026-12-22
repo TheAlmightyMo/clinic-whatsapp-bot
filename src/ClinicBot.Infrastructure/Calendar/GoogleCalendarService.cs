@@ -73,6 +73,46 @@ public sealed class GoogleCalendarService : ICalendarService, IDisposable
         }
     }
 
+    private readonly SemaphoreSlim _healthLock = new(1, 1);
+    private DateTime _healthCheckedUtc = DateTime.MinValue;
+    private bool _healthy;
+
+    public async Task<bool> IsHealthyAsync(CancellationToken ct = default)
+    {
+        // A light reachability probe, cached for 5 minutes so /health stays cheap.
+        if (DateTime.UtcNow - _healthCheckedUtc < TimeSpan.FromMinutes(5))
+        {
+            return _healthy;
+        }
+
+        await _healthLock.WaitAsync(ct);
+        try
+        {
+            if (DateTime.UtcNow - _healthCheckedUtc < TimeSpan.FromMinutes(5))
+            {
+                return _healthy;
+            }
+
+            try
+            {
+                await _service.Calendars.Get(_calendarId).ExecuteAsync(ct);
+                _healthy = true;
+            }
+            catch (GoogleApiException ex)
+            {
+                _logger.LogWarning(ex, "Google Calendar health check failed");
+                _healthy = false;
+            }
+
+            _healthCheckedUtc = DateTime.UtcNow;
+            return _healthy;
+        }
+        finally
+        {
+            _healthLock.Release();
+        }
+    }
+
     private static EventDateTime EventTime(DateTime utc, string timeZone) => new()
     {
         DateTimeDateTimeOffset = new DateTimeOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc)),

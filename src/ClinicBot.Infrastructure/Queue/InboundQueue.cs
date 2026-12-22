@@ -6,6 +6,9 @@ public interface IInboundQueue
 {
     ValueTask EnqueueAsync(InboundMessage message, CancellationToken ct = default);
     IAsyncEnumerable<InboundMessage> ReadAllAsync(CancellationToken ct);
+
+    /// <summary>Messages waiting to be processed (for /health queueDepth).</summary>
+    int Count { get; }
 }
 
 /// <summary>
@@ -27,4 +30,6 @@ public sealed class InboundQueue : IInboundQueue
 
     public IAsyncEnumerable<InboundMessage> ReadAllAsync(CancellationToken ct)
         => _channel.Reader.ReadAllAsync(ct);
+
+    public int Count => _channel.Reader.CanCount ? _channel.Reader.Count : 0;
 }

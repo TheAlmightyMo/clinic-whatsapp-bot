@@ -24,6 +24,12 @@
   <ItemGroup>
     <ProjectReference Include="..\ClinicBot.Domain\ClinicBot.Domain.csproj" />
     <ProjectReference Include="..\ClinicBot.Infrastructure\ClinicBot.Infrastructure.csproj" />
+    <ProjectReference Include="..\ClinicBot.Api\ClinicBot.Api.csproj" />
+  </ItemGroup>
+
+  <!-- The dashboard tests exercise controllers + middleware directly. -->
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
 
   <ItemGroup>

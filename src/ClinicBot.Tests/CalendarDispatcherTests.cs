@@ -30,6 +30,8 @@ public class CalendarDispatcherTests
             Events.Add(calendarEvent);
             return Task.FromResult(_result);
         }
+
+        public Task<bool> IsHealthyAsync(CancellationToken ct = default) => Task.FromResult(true);
     }
 
     private static string? GetConnectionString()

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SmileLine — لوحة التحكم</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo">🦷</span> SmileLine <span class="sub">لوحة التحكم</span></div>
+    <div class="health" id="health" title="حالة النظام"><span class="dot" id="health-dot"></span><span id="health-text">جارٍ التحقق…</span></div>
+  </header>
+
+  <section class="stats" id="stats"></section>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="conversations">المحادثات</button>
+    <button class="tab" data-tab="bookings">الحجوزات</button>
+    <button class="tab" data-tab="services">الخدمات</button>
+  </nav>
+
+  <main>
+    <section id="tab-conversations" class="tabpane active">
+      <div class="convo-layout">
+        <aside class="convo-list">
+          <div class="filter">
+            <button class="chip active" data-status="">الكل</button>
+            <button class="chip" data-status="bot">البوت</button>
+            <button class="chip" data-status="handoff">محوّلة</button>
+          </div>
+          <ul id="convo-items"></ul>
+        </aside>
+        <div class="convo-detail" id="convo-detail"><div class="empty">اختر محادثة لعرض تفاصيلها</div></div>
+      </div>
+    </section>
+
+    <section id="tab-bookings" class="tabpane"><div id="bookings" class="table-wrap"></div></section>
+    <section id="tab-services" class="tabpane"><div id="services" class="cards"></div></section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

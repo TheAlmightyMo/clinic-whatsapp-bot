@@ -20,4 +20,6 @@ public sealed class NullCalendarService : ICalendarService
         _logger.LogInformation("[stub calendar] would create event for {Booking}", calendarEvent.BookingNumber);
         return Task.FromResult(CalendarSyncResult.Synced("stub-" + Guid.NewGuid().ToString("N")));
     }
+
+    public Task<bool> IsHealthyAsync(CancellationToken ct = default) => Task.FromResult(true);
 }
