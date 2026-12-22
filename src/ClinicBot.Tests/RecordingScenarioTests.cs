@@ -41,9 +41,10 @@ public class RecordingScenarioTests
     private static readonly SlotService Slots = new();
     private static readonly ConversationStateMachine Machine = new(Slots);
 
-    private static OfferedSlot Offer(int hour, int minute = 0)
+    // Monday 21 December 2026 unless another day is named (23 = Wednesday).
+    private static OfferedSlot Offer(int hour, int minute = 0, int day = 21)
     {
-        var startUtc = new DateTime(2026, 12, 21, hour - 4, minute, 0, DateTimeKind.Utc); // Dubai = UTC+4
+        var startUtc = new DateTime(2026, 12, day, hour - 4, minute, 0, DateTimeKind.Utc); // Dubai = UTC+4
         var (ar, en) = Slots.Label(startUtc, Clinic);
         return new OfferedSlot(startUtc, ar, en, ar, en);
     }
@@ -125,19 +126,60 @@ public class RecordingScenarioTests
         Assert.True(ReplyValidator.IsFaithful("موعدك الاثنين ٢١ ديسمبر ١٢:٠٠ مساءً.", facts, fallback));
     }
 
-    // #4 / #6 — an outstanding offer constrains the choice.
+    // #4 / #6 — a time that is NOT REALLY AVAILABLE is never booked. The three shown are
+    // a shortlist, not the boundary of availability (#8), so being outside them is not a
+    // reason to refuse; being taken, closed or too soon is.
     [Fact]
-    public void Scenario_4_a_time_that_was_not_offered_is_never_booked()
+    public void Scenario_4_a_time_that_is_not_really_available_is_never_booked()
     {
+        // 15:30 Monday is taken, and it was not among the three offered either.
+        var takenUtc = new DateTime(2026, 12, 21, 11, 30, 0, DateTimeKind.Utc); // 15:30 Dubai
         var r = Machine.Handle(Turn(
             ConversationState.AwaitingSlot,
             new IntentResult(Intent.BookService, 0.9, "cleaning", RequestedTime: new TimeOnly(15, 30)),
-            "٣:٣٠", offered: new[] { Offer(12), Offer(12, 30), Offer(13) }));
+            "٣:٣٠", offered: new[] { Offer(12), Offer(12, 30), Offer(13) },
+            booked: new[] { new BookedSlot(takenUtc, takenUtc.AddMinutes(30)) }));
 
         Assert.Equal(ConversationState.AwaitingSlot, r.State);
         Assert.Null(r.Booking);
         Assert.Contains("الوقت اللي طلبته مش متاح",
             Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages)).Body);
+    }
+
+    // #8 — the shortlist is a convenience, not the boundary of availability. Three slots
+    // are shown because only three reply buttons fit; the day holds far more. A free time
+    // the patient asks for must be BOOKED, not refused for having been left off the list.
+    [Fact]
+    public void Scenario_8_a_fourth_free_slot_on_the_same_day_is_booked_not_refused()
+    {
+        var offers = new[] { Offer(12), Offer(12, 30), Offer(13) };
+        var r = Machine.Handle(Turn(
+            ConversationState.AwaitingSlot,
+            new IntentResult(Intent.BookService, 0.9, "cleaning", RequestedTime: new TimeOnly(15, 30)),
+            "ممكن ٣:٣٠؟", offered: offers));
+
+        Assert.Equal(ConversationState.AwaitingConfirm, r.State);
+        var chosen = Assert.Single(r.OfferedSlots!);
+        Assert.Equal(new DateTime(2026, 12, 21, 11, 30, 0, DateTimeKind.Utc), chosen.StartUtc); // 15:30 Dubai
+        Assert.DoesNotContain(chosen.StartUtc, offers.Select(o => o.StartUtc));                 // genuinely a fourth
+        Assert.Contains("book:confirm",
+            Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages)).Buttons.Select(b => b.Id));
+    }
+
+    [Fact]
+    public void Scenario_8b_a_fourth_slot_with_no_day_named_stays_on_the_offered_day()
+    {
+        // The offer is about WEDNESDAY. A bare time answering it means Wednesday, so
+        // resolving against "today" (Monday) would move the day behind the patient's back.
+        var offers = new[] { Offer(10, 0, 23), Offer(10, 30, 23), Offer(11, 0, 23) };
+        var r = Machine.Handle(Turn(
+            ConversationState.AwaitingSlot,
+            new IntentResult(Intent.BookService, 0.9, "cleaning", RequestedTime: new TimeOnly(16, 0)),
+            "ممكن ٤ العصر؟", offered: offers));
+
+        Assert.Equal(ConversationState.AwaitingConfirm, r.State);
+        Assert.Equal(new DateTime(2026, 12, 23, 12, 0, 0, DateTimeKind.Utc),      // Wed 16:00 Dubai
+            Assert.Single(r.OfferedSlots!).StartUtc);
     }
 
     [Fact]

@@ -668,13 +668,22 @@ public sealed class ConversationStateMachine
 
         if (mentionsTime)
         {
-            // An outstanding offer CONSTRAINS the choice: only a time that was offered
-            // may be booked. If the requested time is not one of them, say so and
-            // re-offer — never quietly book something else (instinct #4/#6).
             if (!serviceChanged && turn.OfferedSlots is { Count: > 0 } shown)
             {
-                return MatchOffered(turn, shown) is { } hit
-                    ? BookingSummary(turn, lang, hit, service)
+                // An outstanding offer is read FIRST: an exact time among the three, or a
+                // bare hour after an offer ("خليه ١٠"), is the patient picking one of them.
+                if (MatchOffered(turn, shown) is { } hit)
+                {
+                    return BookingSummary(turn, lang, hit, service);
+                }
+
+                // The three shown are a shortlist for convenience, NOT the boundary of
+                // availability (instinct #8): only three reply buttons fit, while the day
+                // holds far more free slots. A concrete time that is genuinely free is
+                // therefore booked, on the day under discussion when none was named. Only
+                // a time that is really not free gets the "not available" reply.
+                return ResolveRequestedSlot(turn, service, booked, OfferedDay(turn, shown)) is { } free
+                    ? BookingSummary(turn, lang, ToOffered(free), service)
                     : OfferSlotsFor(turn, lang, service, "time_unavailable");
             }
 
@@ -759,11 +768,13 @@ public sealed class ConversationStateMachine
     }
 
     /// <summary>
-    /// The real, free slot matching the requested time on the requested day — or today
-    /// when no day was named. The day is never moved silently (instinct #9): if the time
-    /// is not free that day, the caller says so and offers the real alternatives.
+    /// The real, free slot matching the requested time on the requested day — or, when no
+    /// day was named, on <paramref name="contextDate"/> (the day the outstanding offer is
+    /// about) and otherwise today. The day is never moved silently (instinct #9): if the
+    /// time is not free that day, the caller says so and offers the real alternatives.
     /// </summary>
-    private SlotOption? ResolveRequestedSlot(ConversationTurn turn, Service service, IReadOnlyList<BookedSlot> booked)
+    private SlotOption? ResolveRequestedSlot(
+        ConversationTurn turn, Service service, IReadOnlyList<BookedSlot> booked, DateOnly? contextDate = null)
     {
         if (turn.Intent.RequestedTime is not { } time || turn.WorkingHours is null)
         {
@@ -771,11 +782,18 @@ public sealed class ConversationStateMachine
         }
 
         var date = turn.Intent.RequestedDate
+            ?? contextDate
             ?? DateOnly.FromDateTime(_slotService.LocalNow(turn.Clinic, turn.NowUtc).Date);
 
         return _slotService.FindAvailableSlotAt(
             date.ToDateTime(time), service.DurationMinutes, turn.WorkingHours, booked, turn.Clinic, turn.NowUtc);
     }
+
+    /// <summary>The clinic-local day the outstanding offer is about. A patient who answers
+    /// an offer with a bare time means that day, so resolving against "today" would move
+    /// the day behind their back (instinct #9).</summary>
+    private DateOnly OfferedDay(ConversationTurn turn, IReadOnlyList<OfferedSlot> shown)
+        => DateOnly.FromDateTime(_slotService.ToClinicLocal(shown[0].StartUtc, turn.Clinic));
 
     private TransitionResult OfferSlotsFor(ConversationTurn turn, string lang, Service service, string? headerKey = null)
     {
