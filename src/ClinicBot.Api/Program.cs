@@ -1,6 +1,8 @@
 using ClinicBot.Api.BackgroundServices;
 using ClinicBot.Domain.Booking;
+using ClinicBot.Domain.Calendar;
 using ClinicBot.Domain.Conversation;
+using ClinicBot.Infrastructure.Calendar;
 using ClinicBot.Infrastructure.Reminders;
 using ClinicBot.Domain.Messaging;
 using ClinicBot.Infrastructure;
@@ -67,6 +69,22 @@ builder.Services.AddHostedService<InboundWorker>();
 // Appointment reminders (DATA_MODEL 2.8): a sweep every 30s sends what is due.
 builder.Services.AddScoped<ReminderDispatcher>();
 builder.Services.AddHostedService<ReminderWorker>();
+
+// Google Calendar sync (ARCHITECTURE.md section 6): the real service once a service
+// account is configured, the stub otherwise so the app still runs in dev.
+builder.Services.Configure<GoogleOptions>(builder.Configuration.GetSection(GoogleOptions.SectionName));
+var googleJson = builder.Configuration[$"{GoogleOptions.SectionName}:ServiceAccountJson"];
+if (!string.IsNullOrWhiteSpace(googleJson))
+{
+    builder.Services.AddSingleton<ICalendarService, GoogleCalendarService>();
+}
+else
+{
+    builder.Services.AddSingleton<ICalendarService, NullCalendarService>();
+}
+
+builder.Services.AddScoped<CalendarDispatcher>();
+builder.Services.AddHostedService<CalendarWorker>();
 
 builder.Services.AddScoped<DemoSeeder>();
 
