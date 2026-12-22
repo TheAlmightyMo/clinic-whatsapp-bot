@@ -1,5 +1,9 @@
+using System.Text.Json;
 using ClinicBot.Api.Dashboard;
+using ClinicBot.Domain.Common;
+using ClinicBot.Domain.Entities;
 using ClinicBot.Domain.Enums;
+using ClinicBot.Domain.Messaging;
 using ClinicBot.Infrastructure;
 using ClinicBot.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
@@ -8,19 +12,190 @@ using Microsoft.Extensions.Options;
 
 namespace ClinicBot.Api.Controllers;
 
-/// <summary>Dashboard conversation views (API_CONTRACT.md 5.1, 5.2). Read-only.</summary>
+/// <summary>Dashboard conversation views and agent actions (API_CONTRACT.md 5.1–5.5).</summary>
 [ApiController]
 [Route("api/conversations")]
 public sealed class ConversationsController : ControllerBase
 {
+    // 60 manual replies a minute across the process (API_CONTRACT.md section 2, rate_limited).
+    private static readonly ReplyRateLimiter ReplyLimiter = new(60, TimeSpan.FromMinutes(1));
+
     private readonly AppDbContext _db;
+    private readonly IWhatsAppSender _sender;
     private readonly string? _slug;
 
-    public ConversationsController(AppDbContext db, IOptions<BotOptions> bot)
+    public ConversationsController(AppDbContext db, IWhatsAppSender sender, IOptions<BotOptions> bot)
     {
         _db = db;
+        _sender = sender;
         _slug = bot.Value.ClinicSlug;
     }
+
+    public sealed record HandoffRequest(string? Reason);
+
+    public sealed record ReplyRequest(string? Text);
+
+    // 5.3 POST /api/conversations/{id}/handoff
+    [HttpPost("{id}/handoff")]
+    public async Task<IActionResult> Handoff(string id, [FromBody] HandoffRequest? body, CancellationToken ct = default)
+    {
+        if (!Guid.TryParse(id, out var convId))
+        {
+            return ApiErrors.Validation("id must be a uuid");
+        }
+
+        var conversation = await _db.Conversations.FirstOrDefaultAsync(c => c.Id == convId, ct);
+        if (conversation is null)
+        {
+            return ApiErrors.NotFound();
+        }
+
+        if (conversation.Status == ConversationStatus.Closed)
+        {
+            return ApiErrors.InvalidState("conversation is closed");
+        }
+
+        if (conversation.Status == ConversationStatus.Bot)
+        {
+            var now = DateTime.UtcNow;
+            var reason = ParseReason(body?.Reason) ?? HandoffReason.PatientRequest;
+            conversation.Status = ConversationStatus.Handoff;
+            conversation.State = ConversationState.Handoff;
+            conversation.HandoffReason = reason;
+            conversation.HandoffAt = now;
+            conversation.UpdatedAt = now;
+            _db.ConversationEvents.Add(new ConversationEvent
+            {
+                Id = UuidV7.NewGuid(), ConversationId = conversation.Id, Type = ConversationEventType.Handoff,
+                ToState = ConversationState.Handoff.ToString(),
+                Detail = JsonSerializer.Serialize(new { reason = DashboardMap.Snake(reason), by = "agent" }), CreatedAt = now,
+            });
+            await _db.SaveChangesAsync(ct);
+        }
+
+        return Ok(new
+        {
+            id = conversation.Id,
+            status = DashboardMap.Snake(conversation.Status),
+            state = conversation.State.ToString(),
+            handoffAt = conversation.HandoffAt is null ? null : Iso(conversation.HandoffAt.Value),
+        });
+    }
+
+    // 5.4 POST /api/conversations/{id}/reply
+    [HttpPost("{id}/reply")]
+    public async Task<IActionResult> Reply(string id, [FromBody] ReplyRequest? body, CancellationToken ct = default)
+    {
+        if (!Guid.TryParse(id, out var convId))
+        {
+            return ApiErrors.Validation("id must be a uuid");
+        }
+
+        var text = body?.Text?.Trim();
+        if (string.IsNullOrEmpty(text) || text.Length > 1000)
+        {
+            return ApiErrors.Validation("text must be 1–1000 characters");
+        }
+
+        var conversation = await _db.Conversations.FirstOrDefaultAsync(c => c.Id == convId, ct);
+        if (conversation is null)
+        {
+            return ApiErrors.NotFound();
+        }
+
+        if (conversation.Status != ConversationStatus.Handoff)
+        {
+            return ApiErrors.InvalidState("a manual reply is only allowed while handed off");
+        }
+
+        if (!ReplyLimiter.TryAcquire())
+        {
+            return ApiErrors.Problem(429, "rate_limited", "Rate limited", "at most 60 replies per minute");
+        }
+
+        var patient = await _db.Patients.FirstAsync(p => p.Id == conversation.PatientId, ct);
+        var now = DateTime.UtcNow;
+        var send = await _sender.SendAsync(patient.UserId, patient.WaId, new TextMessage(text), ct);
+
+        var message = new Message
+        {
+            Id = UuidV7.NewGuid(), ConversationId = conversation.Id, Direction = MessageDirection.Out, Type = MessageType.Text,
+            Body = text, DeliveryStatus = send.Success ? DeliveryStatus.Sent : DeliveryStatus.Failed,
+            WaMessageId = send.WaMessageId, ErrorCode = send.ErrorCode, SentBy = SentBy.Agent, CreatedAt = now,
+        };
+        _db.Messages.Add(message);
+        _db.ConversationEvents.Add(new ConversationEvent
+        {
+            Id = UuidV7.NewGuid(), ConversationId = conversation.Id, Type = ConversationEventType.AgentReply,
+            Detail = JsonSerializer.Serialize(new { length = text.Length }), CreatedAt = now,
+        });
+        conversation.LastOutboundAt = now;
+        conversation.UpdatedAt = now;
+        await _db.SaveChangesAsync(ct);
+
+        if (!send.Success)
+        {
+            var problem = ApiErrors.Problem(502, "whatsapp_send_failed", "WhatsApp send failed", "Meta rejected the message");
+            ((ProblemDetails)problem.Value!).Extensions["metaCode"] = send.ErrorCode;
+            return problem;
+        }
+
+        return Ok(new
+        {
+            messageId = message.Id,
+            waMessageId = send.WaMessageId,
+            deliveryStatus = DashboardMap.Snake(message.DeliveryStatus),
+            at = Iso(now),
+        });
+    }
+
+    // 5.5 POST /api/conversations/{id}/resume-bot
+    [HttpPost("{id}/resume-bot")]
+    public async Task<IActionResult> ResumeBot(string id, CancellationToken ct = default)
+    {
+        if (!Guid.TryParse(id, out var convId))
+        {
+            return ApiErrors.Validation("id must be a uuid");
+        }
+
+        var conversation = await _db.Conversations.FirstOrDefaultAsync(c => c.Id == convId, ct);
+        if (conversation is null)
+        {
+            return ApiErrors.NotFound();
+        }
+
+        if (conversation.Status != ConversationStatus.Handoff)
+        {
+            return ApiErrors.InvalidState("resume is only allowed while handed off");
+        }
+
+        var now = DateTime.UtcNow;
+        conversation.Status = ConversationStatus.Bot;
+        conversation.State = ConversationState.AwaitingService; // a safe re-entry point for the bot
+        conversation.HandoffReason = null;
+        conversation.HandoffAt = null;
+        conversation.UpdatedAt = now;
+        _db.ConversationEvents.Add(new ConversationEvent
+        {
+            Id = UuidV7.NewGuid(), ConversationId = conversation.Id, Type = ConversationEventType.StateTransition,
+            FromState = ConversationState.Handoff.ToString(), ToState = ConversationState.AwaitingService.ToString(),
+            Detail = JsonSerializer.Serialize(new { resumed = true }), CreatedAt = now,
+        });
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new { id = conversation.Id, status = DashboardMap.Snake(conversation.Status), state = conversation.State.ToString() });
+    }
+
+    private static HandoffReason? ParseReason(string? reason) => reason switch
+    {
+        "patient_request" => HandoffReason.PatientRequest,
+        "emergency" => HandoffReason.Emergency,
+        "medical_question" => HandoffReason.MedicalQuestion,
+        "unknown_twice" => HandoffReason.UnknownTwice,
+        "no_availability" => HandoffReason.NoAvailability,
+        "send_failure" => HandoffReason.SendFailure,
+        _ => null,
+    };
 
     // 5.1 GET /api/conversations?status=&page=&pageSize=
     [HttpGet]

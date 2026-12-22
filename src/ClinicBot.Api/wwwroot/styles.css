@@ -85,6 +85,14 @@ th, td { text-align: start; padding: 11px 14px; border-bottom: 1px solid var(--l
 th { background: #f8fafc; color: var(--muted); font-weight: 600; }
 .mono { font-family: ui-monospace, monospace; direction: ltr; }
 
+.actions { margin: 10px 0 4px; padding: 12px; background: #f8fafc; border: 1px solid var(--line); border-radius: 12px; }
+.actions textarea { width: 100%; min-height: 64px; resize: vertical; padding: 10px; border: 1px solid var(--line); border-radius: 10px; font: inherit; }
+.actions .row { display: flex; gap: 8px; margin-top: 8px; }
+.btn { border: 1px solid var(--line); background: #fff; color: var(--ink); border-radius: 10px; padding: 8px 16px; font: inherit; font-weight: 600; cursor: pointer; }
+.btn.primary { background: var(--teal); border-color: var(--teal); color: #fff; }
+.btn.warn { background: #fef3c7; border-color: #fcd34d; color: #92400e; }
+.btn:hover { filter: brightness(.97); }
+
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px; }
 .svc { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
 .svc .n { font-weight: 700; } .svc .ar { color: var(--muted); font-size: 13px; }

@@ -72,15 +72,58 @@ async function selectConversation(id) {
       const d = e.type === "state_transition" ? `${esc(e.from)} → ${esc(e.to)}` : (e.detail ? esc(JSON.stringify(e.detail)) : "");
       return `<li><span class="ev">${esc(e.type)}</span> <span class="dt">${d} · ${time(e.at)}</span></li>`;
     }).join("");
+    const actions = c.status === "handoff"
+      ? `<div class="actions">
+           <textarea id="reply-text" placeholder="اكتب ردك للمريض…"></textarea>
+           <div class="row">
+             <button class="btn primary" onclick="sendReply('${c.id}')">إرسال</button>
+             <button class="btn" onclick="resumeBot('${c.id}')">استئناف البوت</button>
+           </div>
+         </div>`
+      : c.status === "bot"
+        ? `<div class="actions"><button class="btn warn" onclick="handoff('${c.id}')">تحويل للفريق</button></div>`
+        : "";
     $("#convo-detail").innerHTML = `
       <div class="detail-head">
         <div class="who"><div class="name">${esc(c.patient?.name || "مريض")}</div><div class="phone">${esc(c.patient?.maskedPhone || c.patient?.waId || "")}</div></div>
         <div>${badge(c.state, "state")} ${badge(c.status, c.status)}${c.handoffReason ? " " + badge(c.handoffReason, "handoff") : ""}</div>
       </div>
       <div class="section-title">الرسائل</div><div class="msgs">${msgs}</div>
+      ${actions}
       <div class="section-title">الحجوزات</div>${appts}
       <div class="section-title">الخط الزمني</div><ul class="timeline">${tl}</ul>`;
   } catch (e) { console.error(e); }
+}
+
+// ---- agent actions (handoff / reply / resume) -------------------------------
+async function post(path, bodyObj) {
+  return fetch(path, {
+    method: "POST",
+    headers: { ...H, "Content-Type": "application/json" },
+    body: bodyObj ? JSON.stringify(bodyObj) : null,
+  });
+}
+
+async function handoff(id) {
+  await post(`/api/conversations/${id}/handoff`, { reason: "patient_request" });
+  await selectConversation(id); loadConversations(); loadSummary();
+}
+
+async function sendReply(id) {
+  const box = document.getElementById("reply-text");
+  const text = (box?.value || "").trim();
+  if (!text) return;
+  const res = await post(`/api/conversations/${id}/reply`, { text });
+  if (!res.ok) {
+    const e = await res.json().catch(() => ({}));
+    alert("فشل الإرسال: " + (e.metaCode || e.code || res.status));
+  }
+  await selectConversation(id); loadConversations();
+}
+
+async function resumeBot(id) {
+  await post(`/api/conversations/${id}/resume-bot`);
+  await selectConversation(id); loadConversations();
 }
 
 // ---- bookings + services ----------------------------------------------------

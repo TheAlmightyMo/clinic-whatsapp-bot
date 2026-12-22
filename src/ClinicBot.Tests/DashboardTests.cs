@@ -5,9 +5,11 @@ using ClinicBot.Api.Dashboard;
 using ClinicBot.Domain.Entities;
 using ClinicBot.Domain.Enums;
 using ClinicBot.Infrastructure;
+using ClinicBot.Domain.Messaging;
 using ClinicBot.Infrastructure.Calendar;
 using ClinicBot.Infrastructure.Persistence;
 using ClinicBot.Infrastructure.Queue;
+using ClinicBot.Infrastructure.WhatsApp;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -41,8 +43,110 @@ public class DashboardTests
 
     private static IOptions<BotOptions> Bot() => Options.Create(new BotOptions { ClinicSlug = Slug });
 
+    private static ConversationsController Convos(AppDbContext db, IWhatsAppSender? sender = null)
+        => new(db, sender ?? new LoggingWhatsAppSender(NullLogger<LoggingWhatsAppSender>.Instance), Bot());
+
+    private sealed class FailingSender : IWhatsAppSender
+    {
+        public Task<SendResult> SendAsync(string userId, string? waId, OutboundMessage message, CancellationToken ct = default)
+            => Task.FromResult(new SendResult(false, null, "131030"));
+    }
+
     private static JsonElement Body(IActionResult result)
         => JsonSerializer.SerializeToElement(Assert.IsAssignableFrom<ObjectResult>(result).Value, Json);
+
+    private static int Status(IActionResult result) => Assert.IsAssignableFrom<ObjectResult>(result).StatusCode ?? 0;
+
+    [Fact]
+    public async Task Handoff_moves_bot_to_handoff_and_is_idempotent()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var seed = await SeedAsync(db, DateTime.UtcNow);
+
+        var body = Body(await Convos(db).Handoff(seed.ConversationId.ToString(), new ConversationsController.HandoffRequest("patient_request")));
+        Assert.Equal("handoff", body.GetProperty("status").GetString());
+        Assert.Equal("Handoff", body.GetProperty("state").GetString());
+        Assert.NotEqual(JsonValueKind.Null, body.GetProperty("handoffAt").ValueKind);
+
+        var again = Body(await Convos(db).Handoff(seed.ConversationId.ToString(), null)); // idempotent
+        Assert.Equal("handoff", again.GetProperty("status").GetString());
+
+        await tx.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task Handoff_on_closed_is_422()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var seed = await SeedAsync(db, DateTime.UtcNow, ConversationStatus.Closed);
+        Assert.Equal(422, Status(await Convos(db).Handoff(seed.ConversationId.ToString(), null)));
+        await tx.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task Reply_needs_handoff_then_sends_and_stores_as_agent()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var seed = await SeedAsync(db, DateTime.UtcNow); // status = bot
+
+        Assert.Equal(422, Status(await Convos(db).Reply(seed.ConversationId.ToString(), new ConversationsController.ReplyRequest("hi"))));
+
+        await Convos(db).Handoff(seed.ConversationId.ToString(), null);
+        var body = Body(await Convos(db).Reply(seed.ConversationId.ToString(), new ConversationsController.ReplyRequest("أهلاً، معك سارة")));
+        Assert.Equal("sent", body.GetProperty("deliveryStatus").GetString());
+
+        var msg = await db.Messages.AsNoTracking()
+            .FirstAsync(m => m.ConversationId == seed.ConversationId && m.SentBy == SentBy.Agent);
+        Assert.Equal("أهلاً، معك سارة", msg.Body);
+        Assert.Equal(MessageDirection.Out, msg.Direction);
+        Assert.True(await db.ConversationEvents.AnyAsync(e => e.ConversationId == seed.ConversationId && e.Type == ConversationEventType.AgentReply));
+
+        await tx.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task Reply_meta_failure_is_502_and_stores_failed()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var seed = await SeedAsync(db, DateTime.UtcNow, ConversationStatus.Handoff);
+
+        Assert.Equal(502, Status(await Convos(db, new FailingSender()).Reply(seed.ConversationId.ToString(), new ConversationsController.ReplyRequest("hi"))));
+        var msg = await db.Messages.AsNoTracking().FirstAsync(m => m.ConversationId == seed.ConversationId && m.SentBy == SentBy.Agent);
+        Assert.Equal(DeliveryStatus.Failed, msg.DeliveryStatus);
+
+        await tx.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task Resume_bot_needs_handoff_and_returns_to_awaiting_service()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var seed = await SeedAsync(db, DateTime.UtcNow); // bot
+
+        Assert.Equal(422, Status(await Convos(db).ResumeBot(seed.ConversationId.ToString())));
+
+        await Convos(db).Handoff(seed.ConversationId.ToString(), null);
+        var body = Body(await Convos(db).ResumeBot(seed.ConversationId.ToString()));
+        Assert.Equal("bot", body.GetProperty("status").GetString());
+        Assert.Equal("AwaitingService", body.GetProperty("state").GetString());
+
+        await tx.RollbackAsync();
+    }
 
     private sealed record Seeded(Guid ClinicId, Guid ConversationId);
 
@@ -107,7 +211,7 @@ public class DashboardTests
         await using var tx = await db.Database.BeginTransactionAsync();
         var seed = await SeedAsync(db, DateTime.UtcNow);
 
-        var body = Body(await new ConversationsController(db, Bot()).List(null));
+        var body = Body(await Convos(db).List(null));
 
         Assert.Equal(1, body.GetProperty("total").GetInt32()); // slug isolates to this clinic
         var item = body.GetProperty("items")[0];
@@ -129,7 +233,7 @@ public class DashboardTests
         await using var tx = await db.Database.BeginTransactionAsync();
         var seed = await SeedAsync(db, DateTime.UtcNow);
 
-        var body = Body(await new ConversationsController(db, Bot()).Detail(seed.ConversationId.ToString()));
+        var body = Body(await Convos(db).Detail(seed.ConversationId.ToString()));
 
         var messages = body.GetProperty("messages");
         Assert.Equal(2, messages.GetArrayLength());
@@ -151,7 +255,7 @@ public class DashboardTests
         var conn = GetConnectionString();
         if (conn is null) return;
         await using var db = NewContext(conn);
-        var controller = new ConversationsController(db, Bot());
+        var controller = Convos(db);
 
         Assert.Equal(404, Assert.IsAssignableFrom<ObjectResult>(await controller.Detail(Guid.NewGuid().ToString())).StatusCode);
         Assert.Equal(400, Assert.IsAssignableFrom<ObjectResult>(await controller.Detail("not-a-guid")).StatusCode);
