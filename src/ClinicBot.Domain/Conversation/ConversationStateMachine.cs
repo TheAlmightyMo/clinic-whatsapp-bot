@@ -642,16 +642,10 @@ public sealed class ConversationStateMachine
           "ايوة", "أيوة", "ايوه", "أيوه", "حلو", "موافق", "يلا", "يالا", "كده تمام", "زينة" };
 
     // A clear acceptance of what was just offered (never a cancel word; those win first).
+    // Whole-token and negation-aware: "مش ماشي" / "not ok" are refusals, not agreement.
     private static bool IsAffirmative(string? text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return false;
-        }
-
-        var lower = text.ToLowerInvariant().Trim();
-        return Array.Exists(AffirmativeEn, lower.Contains) || Array.Exists(AffirmativeAr, text.Contains);
-    }
+        => !string.IsNullOrWhiteSpace(text)
+            && PhraseMatch.ContainsAnyUnnegated(text, AffirmativeEn.Concat(AffirmativeAr));
 
     private static readonly string[] ChangeTimeEn =
         { "change the time", "change my appointment", "change my booking", "reschedule", "move my appointment", "different time", "another day" };
@@ -663,24 +657,21 @@ public sealed class ConversationStateMachine
 
     /// <summary>"Can we change the time?" — a reschedule of the SAME service (instinct #4).</summary>
     private static bool IsChangeTimeRequest(string? text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return false;
-        }
-
-        var lower = text.ToLowerInvariant();
-        return Array.Exists(ChangeTimeEn, lower.Contains) || Array.Exists(ChangeTimeAr, text.Contains);
-    }
+        => !string.IsNullOrWhiteSpace(text)
+            && PhraseMatch.ContainsAny(text, ChangeTimeEn.Concat(ChangeTimeAr));
 
     private static readonly string[] TimeWordsEn =
-        { "am", "pm", "morning", "afternoon", "evening", "o'clock", "oclock", "noon", "at " };
+        { "am", "pm", "morning", "afternoon", "evening", "oclock", "noon", "today", "tomorrow",
+          "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday" };
 
     private static readonly string[] TimeWordsAr =
         { "ساعة", "الساعة", "الساعه", "الصبح", "العصر", "الضهر", "الظهر", "بالليل", "مساء", "صباح",
-          "واحد", "اتنين", "اثنين", "تلات", "ثلاث", "اربع", "أربع", "خمس", "ست", "سبع", "تمان", "تسع", "عشر" };
+          "النهارده", "النهاردة", "بكره", "بكرة", "السبت", "الاحد", "الاثنين", "الثلاثاء", "الاربع",
+          "الاربعاء", "الخميس", "الجمعة",
+          "واحد", "اتنين", "اثنين", "تلات", "ثلاث", "اربع", "خمس", "ست", "سبع", "تمان", "تسع", "عشر" };
 
-    // A request that names a time (digits, Arabic-Indic digits, or a clock/number word).
+    // A request that names a time: digits (latin or Arabic-Indic), or a clock / day /
+    // number WORD. Whole-token only — "ست" (six) must not fire inside "مستني".
     private static bool HasTimeHint(string? text)
     {
         if (string.IsNullOrWhiteSpace(text))
@@ -688,13 +679,12 @@ public sealed class ConversationStateMachine
             return false;
         }
 
-        if (text.Any(char.IsDigit) || text.Any(c => c is >= '\u0660' and <= '\u0669'))
+        if (text.Any(char.IsDigit))
         {
-            return true;
+            return true; // char.IsDigit covers Arabic-Indic digits too
         }
 
-        var lower = text.ToLowerInvariant();
-        return Array.Exists(TimeWordsEn, lower.Contains) || Array.Exists(TimeWordsAr, text.Contains);
+        return PhraseMatch.ContainsAny(text, TimeWordsEn.Concat(TimeWordsAr));
     }
 
     private TransitionResult BookingSummary(ConversationTurn turn, string lang, OfferedSlot slot, Service? service)
@@ -982,20 +972,9 @@ public sealed class ConversationStateMachine
 
     /// <summary>A cancel button or a clear refusal/cancel phrase — never "yes" (instinct #6).</summary>
     private static bool IsCancel(ConversationTurn turn)
-    {
-        if (turn.ReplyId == "book:cancel")
-        {
-            return true;
-        }
-
-        if (string.IsNullOrWhiteSpace(turn.Text))
-        {
-            return false;
-        }
-
-        var lower = turn.Text.ToLowerInvariant();
-        return Array.Exists(CancelWordsEn, lower.Contains) || Array.Exists(CancelWordsAr, turn.Text.Contains);
-    }
+        => turn.ReplyId == "book:cancel"
+            || (!string.IsNullOrWhiteSpace(turn.Text)
+                && PhraseMatch.ContainsAny(turn.Text, CancelWordsEn.Concat(CancelWordsAr)));
 
     private static Service? FindPending(ConversationTurn turn)
         => turn.PendingServiceId is { } id ? turn.Services.FirstOrDefault(s => s.Id == id) : null;
@@ -1066,15 +1045,8 @@ public sealed class ConversationStateMachine
 
     /// <summary>True when the patient typed a "show me other times" phrase (ar/en). Buttons can't carry it (only three fit).</summary>
     private static bool IsMoreTimesText(string? text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return false;
-        }
-
-        var lower = text.ToLowerInvariant();
-        return Array.Exists(MoreTimesEn, lower.Contains) || Array.Exists(MoreTimesAr, text.Contains);
-    }
+        => !string.IsNullOrWhiteSpace(text)
+            && PhraseMatch.ContainsAny(text, MoreTimesEn.Concat(MoreTimesAr));
 
     private static bool IsUnsupportedMedia(MessageType type) => type is
         MessageType.Image or MessageType.Audio or MessageType.Video or

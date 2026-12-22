@@ -53,8 +53,12 @@ public sealed class RuleBasedIntentInterpreter : IIntentInterpreter
             return new IntentResult(Intent.Unknown, 0.0);
         }
 
+        // Whole-token matching throughout (see PhraseMatch): a keyword must appear as a
+        // token, never hidden inside a longer word.
+        var tokens = PhraseMatch.Tokens(request.Text);
+
         // "Do you take X insurance?" takes priority — the state machine answers from the list.
-        var insurance = MatchInsurance(text, request.Insurers ?? Array.Empty<string>());
+        var insurance = MatchInsurance(tokens, request.Insurers ?? Array.Empty<string>());
         if (insurance.IsInsurance)
         {
             return new IntentResult(Intent.Insurance, 0.8, MatchedInsurer: insurance.Insurer);
@@ -64,7 +68,7 @@ public sealed class RuleBasedIntentInterpreter : IIntentInterpreter
 
         foreach (var (intent, words) in BeforeService)
         {
-            var hit = words.FirstOrDefault(k => text.Contains(Normalize(k), StringComparison.Ordinal));
+            var hit = words.FirstOrDefault(k => PhraseMatch.Contains(tokens, k));
             if (hit is null)
             {
                 continue;
@@ -82,7 +86,7 @@ public sealed class RuleBasedIntentInterpreter : IIntentInterpreter
 
         foreach (var (intent, words) in AfterService)
         {
-            if (words.Any(k => text.Contains(Normalize(k), StringComparison.Ordinal)))
+            if (words.Any(k => PhraseMatch.Contains(tokens, k)))
             {
                 return new IntentResult(intent, 0.8);
             }
@@ -139,19 +143,28 @@ public sealed class RuleBasedIntentInterpreter : IIntentInterpreter
         "Oman Insurance", "Orient", "Watania", "Salama", "GIG", "Thiqa", "Takaful", "Adnic", "Nextcare",
     };
 
-    private static (bool IsInsurance, string? Insurer) MatchInsurance(string normText, IReadOnlyList<string> accepted)
+    private static (bool IsInsurance, string? Insurer) MatchInsurance(string[] tokens, IReadOnlyList<string> accepted)
     {
-        // The clinic's own list first (so the matched name compares against it), then the wider set.
+        // The clinic's own list first (so the matched name compares against it), then the
+        // wider set, de-duplicated by normalized form ("NextCare" / "Nextcare"). A
+        // multi-word insurer needs all of its tokens, so a token it shares with another
+        // name ("Insurance") can never resolve it on its own.
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var insurer in accepted.Concat(KnownInsurers))
         {
             var normInsurer = Normalize(insurer);
-            if (normInsurer.Length > 0 && normText.Contains(normInsurer, StringComparison.Ordinal))
+            if (normInsurer.Length == 0 || !seen.Add(normInsurer))
+            {
+                continue;
+            }
+
+            if (PhraseMatch.Contains(tokens, insurer))
             {
                 return (true, insurer);
             }
         }
 
-        var hasKeyword = InsuranceKeywords.Any(k => normText.Contains(k, StringComparison.Ordinal));
+        var hasKeyword = InsuranceKeywords.Any(k => PhraseMatch.Contains(tokens, k));
         return (hasKeyword, null);
     }
 
@@ -224,35 +237,7 @@ public sealed class RuleBasedIntentInterpreter : IIntentInterpreter
             .Concat(Normalize(service.NameEn).Split(' '))
             .Where(w => w.Length >= 4);
 
-    private static string Normalize(string? text)
-    {
-        if (string.IsNullOrEmpty(text))
-        {
-            return string.Empty;
-        }
-
-        var sb = new StringBuilder(text.Length);
-        foreach (var raw in text.ToLowerInvariant())
-        {
-            // Normalise Arabic letter variants so hamza/alef/ta-marbuta forms match.
-            var c = raw switch
-            {
-                '\u0623' or '\u0625' or '\u0622' or '\u0671' => '\u0627', // أ إ آ ٱ -> ا
-                '\u0649' => '\u064A', // ى -> ي
-                '\u0629' => '\u0647', // ة -> ه
-                _ => raw,
-            };
-
-            if (c is >= '\u064B' and <= '\u0652')
-            {
-                continue; // Arabic diacritics (tashkeel)
-            }
-
-            sb.Append(char.IsLetterOrDigit(c) ? c : ' ');
-        }
-
-        return Regex.Replace(sb.ToString(), @"\s+", " ").Trim();
-    }
+    private static string Normalize(string? text) => PhraseMatch.Normalize(text);
 
     private static int Levenshtein(string a, string b)
     {

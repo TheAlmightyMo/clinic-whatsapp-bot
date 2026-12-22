@@ -738,6 +738,26 @@ public class ConversationStateMachineTests
         Assert.NotNull(r.Booking);
     }
 
+    [Theory]
+    [InlineData("مش ماشي")]
+    [InlineData("مش أكيد")]
+    [InlineData("مش تمام")]
+    [InlineData("not ok")]
+    public void A_negated_agreement_never_confirms_the_booking(string text)
+    {
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingConfirm, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.Unknown, 0.0), "ar", Services, Clinic,
+            PendingServiceId: CleaningId, WorkingHours: Hours(), BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            OfferedSlots: new[] { Chosen() }, Text: text);
+
+        var r = Machine.Handle(turn);
+
+        Assert.NotEqual(ConversationState.Booked, r.State);
+        Assert.Null(r.Booking);
+    }
+
     [Fact]
     public void Every_service_row_carries_its_own_service_id()
     {
