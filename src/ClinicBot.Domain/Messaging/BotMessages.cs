@@ -19,6 +19,11 @@ public static class BotMessages
         ["greeting_body"] = new(
             "أهلاً وسهلاً في عيادة سمايل لاين لطب الأسنان 🦷\nاختر الخدمة اللي تهمك، أو اكتب سؤالك وأنا أساعدك.",
             "Welcome to SmileLine Dental Clinic 🦷\nPick a service, or just type your question."),
+        // Mid-conversation services menu body — NEVER re-greets (the greeting is only
+        // for the very first contact; see greeting_body).
+        ["services_intro"] = new(
+            "دي خدماتنا، اختر اللي يهمك 👇",
+            "Here are our services — pick the one you need 👇"),
         ["services_header"] = new("خدماتنا", "Our services"),
         ["services_footer"] = new("عيادة سمايل لاين · دبي", "SmileLine Dental Clinic · Dubai"),
         ["services_button"] = new("اختر الخدمة", "Choose service"),
@@ -99,6 +104,9 @@ public static class BotMessages
         ["cancel_ack"] = new(
             "تمام، مفيش حجز. تحب نبدأ من الأول؟",
             "Okay, no booking made. Start again?"),
+        ["thanks_ack"] = new(
+            "العفو 🌟 تحت أمرك في أي وقت.",
+            "You're welcome 🌟 Anytime."),
         ["more_slots_handoff"] = new(
             "تحب حد من الفريق يساعدك في اختيار الوقت؟",
             "Would you like someone from the team to help you pick a time?"),

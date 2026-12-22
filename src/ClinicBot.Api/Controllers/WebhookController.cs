@@ -17,6 +17,7 @@ public sealed class WebhookController : ControllerBase
     private readonly IWebhookSignatureVerifier _signatureVerifier;
     private readonly AppDbContext _db;
     private readonly IInboundQueue _queue;
+    private readonly ProcessedMessageTracker _seen;
     private readonly WhatsAppOptions _options;
     private readonly ILogger<WebhookController> _logger;
 
@@ -24,12 +25,14 @@ public sealed class WebhookController : ControllerBase
         IWebhookSignatureVerifier signatureVerifier,
         AppDbContext db,
         IInboundQueue queue,
+        ProcessedMessageTracker seen,
         IOptions<WhatsAppOptions> options,
         ILogger<WebhookController> logger)
     {
         _signatureVerifier = signatureVerifier;
         _db = db;
         _queue = queue;
+        _seen = seen;
         _options = options.Value;
         _logger = logger;
     }
@@ -105,6 +108,14 @@ public sealed class WebhookController : ControllerBase
     {
         foreach (var message in InboundMessageParser.Parse(rawBody))
         {
+            // Drop a re-delivered message id here, before it can produce a second
+            // reply. The durable dedup in InboundProcessor still guards across restarts.
+            if (!_seen.TryMarkNew(message.WaMessageId))
+            {
+                _logger.LogInformation("Duplicate inbound {Id} dropped at ingestion (Meta retry)", message.WaMessageId);
+                continue;
+            }
+
             await _queue.EnqueueAsync(message);
         }
     }

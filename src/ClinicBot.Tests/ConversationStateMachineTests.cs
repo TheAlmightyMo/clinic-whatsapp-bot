@@ -77,13 +77,31 @@ public class ConversationStateMachineTests
     }
 
     [Fact]
-    public void T3_prices_then_services()
+    public void T3_prices_is_a_single_message_with_no_appended_menu()
     {
         var r = Run(ConversationState.AwaitingService, Intent.Prices);
         Assert.Equal(ConversationState.AwaitingService, r.State);
-        Assert.Equal(2, r.Plan.Messages.Count);
-        Assert.IsType<TextMessage>(r.Plan.Messages[0]);
-        Assert.IsType<ListMessage>(r.Plan.Messages[1]);
+        // One inbound -> one outbound: just the prices, never the services menu.
+        var text = Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Contains("٢٥٠", text.Body);
+    }
+
+    [Fact]
+    public void Mid_conversation_services_list_does_not_regreet()
+    {
+        // "Other service" shows the list again, but must NOT repeat the greeting.
+        var r = Machine.Handle(BookTurn(ConversationState.AwaitingBookIntent, "book:other"));
+        var list = Assert.IsType<ListMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Equal(BotMessages.Get("services_intro", "ar"), list.Body);
+        Assert.NotEqual(BotMessages.Get("greeting_body", "ar"), list.Body);
+    }
+
+    [Fact]
+    public void First_contact_greets_once()
+    {
+        var r = Run(ConversationState.New, Intent.Greeting);
+        var list = Assert.IsType<ListMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Equal(BotMessages.Get("greeting_body", "ar"), list.Body);
     }
 
     [Fact]
@@ -329,14 +347,12 @@ public class ConversationStateMachineTests
     }
 
     [Fact]
-    public void T15_cancel_acknowledges_and_shows_the_services()
+    public void T15_cancel_acknowledges_with_a_single_message()
     {
         var r = Machine.Handle(ConfirmTurn("book:cancel", new[] { Chosen() }));
         Assert.Equal(ConversationState.AwaitingService, r.State);
         Assert.Null(r.Booking);
-        Assert.Equal(2, r.Plan.Messages.Count);
-        Assert.Equal(BotMessages.Get("cancel_ack", "ar"), Assert.IsType<TextMessage>(r.Plan.Messages[0]).Body);
-        Assert.IsType<ListMessage>(r.Plan.Messages[1]);
+        Assert.Equal(BotMessages.Get("cancel_ack", "ar"), Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages)).Body);
     }
 
     // --- insurance (answered from the clinic's accepted list) ---

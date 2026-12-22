@@ -46,6 +46,9 @@ builder.Services.Configure<BotOptions>(builder.Configuration.GetSection(BotOptio
 // per-sender lock, and a background worker that persists each message.
 builder.Services.AddSingleton<IInboundQueue, InboundQueue>();
 builder.Services.AddSingleton<KeyedAsyncLock>();
+// Fast synchronous guard against Meta re-deliveries (one inbound -> one reply), in
+// front of the durable wa_message_id dedup in InboundProcessor.
+builder.Services.AddSingleton<ProcessedMessageTracker>();
 
 // Conversation brain (CONVERSATION_SPEC.md).
 builder.Services.AddSingleton<IIntentInterpreter, RuleBasedIntentInterpreter>();

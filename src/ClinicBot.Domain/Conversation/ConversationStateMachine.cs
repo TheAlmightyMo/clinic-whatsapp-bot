@@ -103,21 +103,23 @@ public sealed class ConversationStateMachine
             case Intent.BookService:
                 return AskWhichService(turn, lang);
 
+            // One inbound -> one outbound. The services menu is NEVER appended to an
+            // answer (instinct #5); the patient types a service name or "book" to go on.
             case Intent.Prices:
                 return Transition(turn, lang, ConversationState.AwaitingService, 0, null,
-                    OutboundPlan.Of(PricesList(turn, lang), ServicesList(turn, lang)), "prices");
+                    OutboundPlan.Of(PricesList(turn, lang)), "prices");
 
             case Intent.Hours:
                 return Transition(turn, lang, ConversationState.AwaitingService, 0, null,
-                    OutboundPlan.Of(new TextMessage(BotMessages.Get("hours", lang)), ServicesList(turn, lang)), "hours");
+                    OutboundPlan.Of(new TextMessage(BotMessages.Get("hours", lang))), "hours");
 
             case Intent.Location:
                 return Transition(turn, lang, ConversationState.AwaitingService, 0, null,
-                    OutboundPlan.Of(new TextMessage(LocationText(turn, lang)), ServicesList(turn, lang)), "location");
+                    OutboundPlan.Of(new TextMessage(LocationText(turn, lang))), "location");
 
             case Intent.Thanks:
                 return Transition(turn, lang, ConversationState.AwaitingService, 0, null,
-                    OutboundPlan.Of(ServicesList(turn, lang)), "thanks");
+                    OutboundPlan.Of(new TextMessage(BotMessages.Get("thanks_ack", lang))), "thanks");
 
             default:
                 return Unknown(turn, lang);
@@ -286,7 +288,7 @@ public sealed class ConversationStateMachine
 
     private TransitionResult Cancel(ConversationTurn turn, string lang)
         => Transition(turn, lang, ConversationState.AwaitingService, 0, null,
-            OutboundPlan.Of(new TextMessage(BotMessages.Get("cancel_ack", lang)), ServicesList(turn, lang)), "cancelled");
+            OutboundPlan.Of(new TextMessage(BotMessages.Get("cancel_ack", lang))), "cancelled");
 
     private TransitionResult SlotTaken(ConversationTurn turn, string lang)
     {
@@ -427,9 +429,15 @@ public sealed class ConversationStateMachine
         },
     };
 
+    // Shows the services list. The greeting is added ONLY on the very first contact
+    // or an explicit hello; every other entry (lost context, "other service", restart)
+    // shows the same list WITHOUT re-greeting (instinct #5). So every caller is safe.
     private TransitionResult Welcome(ConversationTurn turn, string lang)
-        => Transition(turn, lang, ConversationState.AwaitingService, 0, null,
-            OutboundPlan.Of(ServicesList(turn, lang)), "greeting");
+    {
+        var greet = turn.CurrentState == ConversationState.New || turn.Intent.Intent == Intent.Greeting;
+        return Transition(turn, lang, ConversationState.AwaitingService, 0, null,
+            OutboundPlan.Of(ServicesList(turn, lang, greeting: greet)), greet ? "greeting" : "services");
+    }
 
     private TransitionResult AskWhichService(ConversationTurn turn, string lang)
         => Transition(turn, lang, ConversationState.AwaitingService, 0, null,
@@ -607,7 +615,7 @@ public sealed class ConversationStateMachine
         return booked.Any(b => startUtc < b.EndUtc && b.StartUtc < endUtc);
     }
 
-    private static ListMessage ServicesList(ConversationTurn turn, string lang)
+    private static ListMessage ServicesList(ConversationTurn turn, string lang, bool greeting = false)
     {
         var rows = turn.Services
             .Where(s => s.IsActive)
@@ -623,7 +631,8 @@ public sealed class ConversationStateMachine
 
         return new ListMessage(
             BotMessages.Get("services_header", lang),
-            BotMessages.Get("greeting_body", lang),
+            // The greeting only on first contact; mid-conversation uses a neutral intro.
+            BotMessages.Get(greeting ? "greeting_body" : "services_intro", lang),
             BotMessages.Get("services_footer", lang),
             BotMessages.Get("services_button", lang),
             new[] { new ListSection(null, rows) });
