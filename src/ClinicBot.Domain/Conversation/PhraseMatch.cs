@@ -136,9 +136,40 @@ public static class PhraseMatch
     {
         var text = StripArticle(textToken);
         var needle = StripArticle(needleToken);
-        return string.Equals(text, needle, StringComparison.Ordinal)
-            || (needle.Length >= 4 && text.StartsWith(needle, StringComparison.Ordinal));
+        if (string.Equals(text, needle, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (needle.Length < 4)
+        {
+            return false; // short needles stay strict — that is where the bug lived
+        }
+
+        // A suffix on the word ("تاني" in "تانية", "تنظيف" in "تنظيفات").
+        if (text.StartsWith(needle, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // A verb prefix before it ("كنسل" in "تكنسل", "الغاء" in "بالغاء"). Only this
+        // known set, so an unrelated word ending in the needle — "اهتمام" against
+        // "تمام" — is not swept in (instinct #12).
+        foreach (var prefix in VerbPrefixes)
+        {
+            if (text.Length == needle.Length + prefix.Length
+                && text.StartsWith(prefix, StringComparison.Ordinal)
+                && text.EndsWith(needle, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
+
+    private static readonly string[] VerbPrefixes =
+        { "ت", "ي", "ن", "ب", "س", "ح", "بت", "بن", "بي", "هت", "هن", "هي", "وت", "ون", "وي", "لت", "لي" };
 
     // "الأسعار" -> "اسعار". Only for tokens long enough that the article is not the word.
     private static string StripArticle(string word)

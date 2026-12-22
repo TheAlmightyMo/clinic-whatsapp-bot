@@ -42,6 +42,11 @@ public sealed record TransitionResult
 
     /// <summary>Non-null means the caller must create this appointment (T13).</summary>
     public BookingRequest? Booking { get; init; }
+
+    /// <summary>Non-null means the caller must mark that booking cancelled. The bot has
+    /// told the patient it is cancelled, so the row must not stay live and must not
+    /// surface from a later "my appointment" lookup.</summary>
+    public string? CancelsBookingNumber { get; init; }
     public required string Language { get; init; }
     public required OutboundPlan Plan { get; init; }
 

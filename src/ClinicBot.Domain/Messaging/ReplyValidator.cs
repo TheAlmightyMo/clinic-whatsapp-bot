@@ -47,9 +47,58 @@ public static class ReplyValidator
             }
         }
 
+        // A composed reply must not flip AM/PM on a time it was given. The labels are
+        // correct at source; this stops the wording from turning noon into midnight.
+        if (!MeridiemAgrees(composed, facts))
+        {
+            return false;
+        }
+
         // Every number must come from the facts or the approved fallback.
         var allowed = AllowedNumbers(facts, fallback);
         return Numbers(composed).All(allowed.Contains);
+    }
+
+    private static readonly string[] ArabicMeridiems = { "صباح", "مساء" };
+
+    private static bool MeridiemAgrees(string composed, ReplyFacts facts)
+    {
+        var labels = new List<string>();
+        if (!string.IsNullOrEmpty(facts.SlotLabel))
+        {
+            labels.Add(facts.SlotLabel);
+        }
+
+        if (facts.SlotLabels is { Count: > 0 })
+        {
+            labels.AddRange(facts.SlotLabels);
+        }
+
+        if (labels.Count == 0)
+        {
+            return true; // no time was provided, so nothing to contradict
+        }
+
+        foreach (var meridiem in ArabicMeridiems)
+        {
+            var inFacts = labels.Any(l => l.Contains(meridiem, StringComparison.Ordinal));
+            if (!inFacts && composed.Contains(meridiem, StringComparison.Ordinal))
+            {
+                return false; // states a half of the day none of the slots is in
+            }
+        }
+
+        var tokens = PhraseMatch.Tokens(composed);
+        foreach (var meridiem in new[] { "am", "pm" })
+        {
+            var inFacts = labels.Any(l => PhraseMatch.Contains(PhraseMatch.Tokens(l), meridiem));
+            if (!inFacts && PhraseMatch.Contains(tokens, meridiem))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static HashSet<string> AllowedNumbers(ReplyFacts facts, string fallback)

@@ -113,7 +113,11 @@ public sealed class ConversationStateMachine
                 return Info(turn, lang, new TextMessage(BotMessages.Get("hours", lang)), "hours");
             case Intent.Location:
                 return Info(turn, lang, new TextMessage(LocationText(turn, lang)), "location");
-            case Intent.Thanks:
+
+            // An acknowledgement is NOT a clear intent. "تمام" after a summary is an
+            // acceptance, not thanks, so a closer may never preempt a step that is
+            // waiting for a yes (instinct #1) — it is only an answer where nothing pends.
+            case Intent.Thanks when !IsAwaitingAnswer(turn.CurrentState):
                 return Info(turn, lang, new TextMessage(BotMessages.Get("thanks_ack", lang)), "thanks");
         }
 
@@ -205,6 +209,13 @@ public sealed class ConversationStateMachine
         State = ConversationState.New, Status = ConversationStatus.Bot, UnknownStreak = 0,
         Language = lang, Plan = OutboundPlan.Empty, Events = Array.Empty<TransitionEvent>(),
     };
+
+    /// <summary>States where the bot has asked something and is waiting for the answer.
+    /// An acknowledgement there belongs to the question, not to a global intent.</summary>
+    private static bool IsAwaitingAnswer(ConversationState state)
+        => state is ConversationState.AwaitingBookIntent
+            or ConversationState.AwaitingSlot
+            or ConversationState.AwaitingConfirm;
 
     /// <summary>The service this message itself names (never the pending fallback), so a
     /// generic price question is not mistaken for one about the drafted service.</summary>
@@ -520,7 +531,7 @@ public sealed class ConversationStateMachine
                 "booking_confirmed", Name(service, lang), service.PriceAmount, turn.Clinic.Currency,
                 service.DurationMinutes,
                 SlotLabel: lang == "en" ? chosen.LabelEn : chosen.LabelAr,
-                PatientName: turn.PatientName,
+                PatientName: FirstName(turn),
                 Address: lang == "en" ? turn.Clinic.AddressEn : turn.Clinic.AddressAr,
                 OtherServiceNames: OtherNames(turn, service, lang)),
             Plan = new OutboundPlan(messages),
@@ -531,9 +542,36 @@ public sealed class ConversationStateMachine
         };
     }
 
+    /// <summary>
+    /// Cancelling. If the patient already has a live confirmed booking, that booking is
+    /// what gets cancelled, and the reply names it — "no booking" must never be claimed
+    /// while the appointment is still live (instinct #2). Otherwise this only abandons
+    /// the draft in progress.
+    /// </summary>
     private TransitionResult Cancel(ConversationTurn turn, string lang)
-        => Transition(turn, lang, ConversationState.AwaitingService, 0, null,
+    {
+        if (turn.NearestAppointment is { } live)
+        {
+            var body = BotMessages.Get("booking_cancelled", lang)
+                .Replace("{booking_number}", live.BookingNumber)
+                .Replace("{slot}", _slotService.Label(live.StartUtc, turn.Clinic) is var (ar, en) && lang == "en" ? en : ar);
+
+            return new TransitionResult
+            {
+                State = ConversationState.AwaitingService, Status = ConversationStatus.Bot, UnknownStreak = 0,
+                Language = lang, CancelsBookingNumber = live.BookingNumber,
+                Plan = OutboundPlan.Of(new TextMessage(body)),
+                Events = new TransitionEvent[]
+                {
+                    new(ConversationEventType.StateTransition, turn.CurrentState.ToString(), ConversationState.AwaitingService.ToString()),
+                    new(ConversationEventType.Booking, Detail: "cancelled:" + live.BookingNumber),
+                },
+            };
+        }
+
+        return Transition(turn, lang, ConversationState.AwaitingService, 0, null,
             OutboundPlan.Of(new TextMessage(BotMessages.Get("cancel_ack", lang))), "cancelled");
+    }
 
     private TransitionResult SlotTaken(ConversationTurn turn, string lang)
     {
@@ -630,41 +668,100 @@ public sealed class ConversationStateMachine
 
         if (mentionsTime)
         {
-            // If the requested time is one of the slots we actually offered, book THAT
-            // slot — saying "not available" about a time we just offered is wrong (#4).
-            if (!serviceChanged && turn.Intent.RequestedTime is { } wanted
-                && turn.OfferedSlots is { Count: > 0 } shown)
+            // An outstanding offer CONSTRAINS the choice: only a time that was offered
+            // may be booked. If the requested time is not one of them, say so and
+            // re-offer — never quietly book something else (instinct #4/#6).
+            if (!serviceChanged && turn.OfferedSlots is { Count: > 0 } shown)
             {
-                var hit = shown.FirstOrDefault(o =>
-                {
-                    var local = _slotService.ToClinicLocal(o.StartUtc, turn.Clinic);
-                    return TimeOnly.FromDateTime(local) == wanted
-                        && (turn.Intent.RequestedDate is not { } on || DateOnly.FromDateTime(local) == on);
-                });
-
-                if (hit is not null)
-                {
-                    return BookingSummary(turn, lang, hit, service);
-                }
+                return MatchOffered(turn, shown) is { } hit
+                    ? BookingSummary(turn, lang, hit, service)
+                    : OfferSlotsFor(turn, lang, service, "time_unavailable");
             }
 
+            // With no offer outstanding, resolve against real availability — on the
+            // requested day only. Never move the day silently (instinct #9).
             var exact = ResolveRequestedSlot(turn, service, booked);
-            if (exact is not null)
-            {
-                return BookingSummary(turn, lang, ToOffered(exact), service);
-            }
-
-            // Never confirm a time the patient did not accept (instinct #2): say the
-            // requested time is not available, then offer the real nearest ones.
-            return OfferSlotsFor(turn, lang, service, "time_unavailable");
+            return exact is not null
+                ? BookingSummary(turn, lang, ToOffered(exact), service)
+                : OfferSlotsFor(turn, lang, service, "time_unavailable");
         }
 
         return OfferSlotsFor(turn, lang, service); // service known, no time named
     }
 
     /// <summary>
-    /// The real, free slot matching the requested time, or null when we cannot honour
-    /// it. A time without a date is tried on each day of the horizon, nearest first.
+    /// The offered slot the patient just picked: by an explicit time, or by a bare hour
+    /// after an offer ("خليه ١٠" selects the 10:00 offer). Null when it cannot be
+    /// resolved, which makes the caller ask rather than confirm something else.
+    /// </summary>
+    private OfferedSlot? MatchOffered(ConversationTurn turn, IReadOnlyList<OfferedSlot> shown)
+    {
+        foreach (var offer in shown)
+        {
+            var local = _slotService.ToClinicLocal(offer.StartUtc, turn.Clinic);
+            if (turn.Intent.RequestedTime is { } wanted
+                && TimeOnly.FromDateTime(local) == wanted
+                && (turn.Intent.RequestedDate is not { } on || DateOnly.FromDateTime(local) == on))
+            {
+                return offer;
+            }
+        }
+
+        if (turn.Intent.RequestedTime is null && BareHour(turn.Text) is { } hour)
+        {
+            foreach (var offer in shown)
+            {
+                var local = _slotService.ToClinicLocal(offer.StartUtc, turn.Clinic);
+                if (local.Hour == hour || (hour <= 11 && local.Hour == hour + 12))
+                {
+                    return offer;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>A single 1–2 digit number in the message, read as an hour (latin or
+    /// Arabic-Indic). Several numbers mean it is not a plain hour.</summary>
+    private static int? BareHour(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        var groups = new List<string>();
+        var current = new StringBuilder();
+        foreach (var c in text)
+        {
+            var digit = c is >= '\u0660' and <= '\u0669' ? (char)('0' + (c - '\u0660')) : c;
+            if (digit is >= '0' and <= '9')
+            {
+                current.Append(digit);
+            }
+            else if (current.Length > 0)
+            {
+                groups.Add(current.ToString());
+                current.Clear();
+            }
+        }
+
+        if (current.Length > 0)
+        {
+            groups.Add(current.ToString());
+        }
+
+        return groups.Count == 1 && groups[0].Length <= 2
+            && int.TryParse(groups[0], out var hour) && hour is >= 0 and <= 23
+            ? hour
+            : null;
+    }
+
+    /// <summary>
+    /// The real, free slot matching the requested time on the requested day — or today
+    /// when no day was named. The day is never moved silently (instinct #9): if the time
+    /// is not free that day, the caller says so and offers the real alternatives.
     /// </summary>
     private SlotOption? ResolveRequestedSlot(ConversationTurn turn, Service service, IReadOnlyList<BookedSlot> booked)
     {
@@ -673,25 +770,11 @@ public sealed class ConversationStateMachine
             return null; // no concrete time -> nothing may be confirmed
         }
 
-        if (turn.Intent.RequestedDate is { } date)
-        {
-            return _slotService.FindAvailableSlotAt(
-                date.ToDateTime(time), service.DurationMinutes, turn.WorkingHours, booked, turn.Clinic, turn.NowUtc);
-        }
+        var date = turn.Intent.RequestedDate
+            ?? DateOnly.FromDateTime(_slotService.LocalNow(turn.Clinic, turn.NowUtc).Date);
 
-        var today = DateOnly.FromDateTime(_slotService.LocalNow(turn.Clinic, turn.NowUtc).Date);
-        for (var offset = 0; offset <= turn.Clinic.BookingHorizonDays; offset++)
-        {
-            var hit = _slotService.FindAvailableSlotAt(
-                today.AddDays(offset).ToDateTime(time), service.DurationMinutes,
-                turn.WorkingHours, booked, turn.Clinic, turn.NowUtc);
-            if (hit is not null)
-            {
-                return hit;
-            }
-        }
-
-        return null;
+        return _slotService.FindAvailableSlotAt(
+            date.ToDateTime(time), service.DurationMinutes, turn.WorkingHours, booked, turn.Clinic, turn.NowUtc);
     }
 
     private TransitionResult OfferSlotsFor(ConversationTurn turn, string lang, Service service, string? headerKey = null)
@@ -744,7 +827,7 @@ public sealed class ConversationStateMachine
                 headerKey == "slots_offer_body" ? "slots_offer" : headerKey,
                 service is null ? null : Name(service, lang),
                 SlotLabels: offered.Select(o => lang == "en" ? o.LabelEn : o.LabelAr).ToList(),
-                PatientName: round == 0 ? turn.PatientName : null,
+                PatientName: round == 0 ? FirstName(turn) : null,
                 OtherServiceNames: service is null ? null : OtherNames(turn, service, lang)),
             Events = new TransitionEvent[]
             {
@@ -886,7 +969,7 @@ public sealed class ConversationStateMachine
                 "booking_summary", Name(service, lang), service.PriceAmount, turn.Clinic.Currency,
                 service.DurationMinutes,
                 SlotLabel: lang == "en" ? slot.LabelEn : slot.LabelAr,
-                PatientName: turn.PatientName,
+                PatientName: FirstName(turn),
                 Address: lang == "en" ? turn.Clinic.AddressEn : turn.Clinic.AddressAr,
                 OtherServiceNames: OtherNames(turn, service, lang)),
             OfferedSlots = new[] { slot }, // remember the chosen slot for the confirm step
@@ -949,7 +1032,7 @@ public sealed class ConversationStateMachine
         {
             Facts = new ReplyFacts(
                 "service_details", name, service.PriceAmount, turn.Clinic.Currency, service.DurationMinutes,
-                PatientName: turn.PatientName, OtherServiceNames: OtherNames(turn, service, lang)),
+                PatientName: FirstName(turn), OtherServiceNames: OtherNames(turn, service, lang)),
         };
     }
 
@@ -1141,15 +1224,21 @@ public sealed class ConversationStateMachine
     // using the FIRST word only — "يا Mahmood" reads naturally; the full name reads like
     // a database field (instinct #3).
     private static string NamePrefix(ConversationTurn turn, string lang)
+        => FirstName(turn) is { } first
+            ? BotMessages.Get("name_prefix", lang).Replace("{name}", first)
+            : string.Empty;
+
+    /// <summary>The patient's FIRST name only. The facts carry this too, so a composed
+    /// reply cannot greet with the whole profile name (instinct #10).</summary>
+    private static string? FirstName(ConversationTurn turn)
     {
-        if (string.IsNullOrEmpty(turn.PatientName))
+        if (string.IsNullOrWhiteSpace(turn.PatientName))
         {
-            return string.Empty;
+            return null;
         }
 
         var parts = turn.PatientName.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        var first = parts.Length > 0 ? parts[0] : turn.PatientName;
-        return BotMessages.Get("name_prefix", lang).Replace("{name}", first);
+        return parts.Length > 0 ? parts[0] : turn.PatientName;
     }
 
     private static readonly string[] CancelWordsEn =

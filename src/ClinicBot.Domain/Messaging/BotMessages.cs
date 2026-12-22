@@ -104,6 +104,16 @@ public static class BotMessages
         ["cancel_ack"] = new(
             "تمام، مفيش حجز. تحب نبدأ من الأول؟",
             "Okay, no booking made. Start again?"),
+        // A CONFIRMED booking was cancelled — say which one, so "no booking" is never
+        // claimed while the appointment is still live.
+        ["booking_cancelled"] = new(
+            "تم إلغاء حجزك {booking_number} ({slot}). تحب تحجز موعد تاني؟",
+            "Your booking {booking_number} ({slot}) has been cancelled. Would you like to book another time?"),
+        // The duplicate guard would have repeated the previous message; say something
+        // else rather than leaving the turn silent.
+        ["still_here"] = new(
+            "تحت أمرك 🌟 تحب تحجز موعد، تعرف الأسعار، ولا تكلم الفريق؟",
+            "I'm here 🌟 Would you like to book, see prices, or talk to the team?"),
         ["thanks_ack"] = new(
             "العفو 🌟 تحت أمرك في أي وقت.",
             "You're welcome 🌟 Anytime."),

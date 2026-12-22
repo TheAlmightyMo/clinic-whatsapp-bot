@@ -186,21 +186,20 @@ public sealed class InboundProcessor
             .Select(a => new BookedSlot(a.StartsAt, a.EndsAt))
             .ToListAsync(ct);
 
-        // T20: only load when asked — the nearest upcoming booked appointment.
+        // The patient's own live booking: THIS sender, confirmed and still upcoming,
+        // earliest first. Never a cancelled or past row. Loaded every turn, because a
+        // cancellation must act on it as well as "my appointment" reading it.
         NearestBooking? nearest = null;
-        if (intent.Intent == Intent.MyAppointment)
+        var liveBooking = await _db.Appointments
+            .Where(a => a.PatientId == patient.Id && a.Status == AppointmentStatus.Booked && a.StartsAt >= now)
+            .OrderBy(a => a.StartsAt)
+            .FirstOrDefaultAsync(ct);
+        if (liveBooking is not null)
         {
-            var appointment = await _db.Appointments
-                .Where(a => a.PatientId == patient.Id && a.Status == AppointmentStatus.Booked && a.StartsAt >= now)
-                .OrderBy(a => a.StartsAt)
-                .FirstOrDefaultAsync(ct);
-            if (appointment is not null)
-            {
-                var service = services.FirstOrDefault(s => s.Id == appointment.ServiceId);
-                nearest = new NearestBooking(
-                    appointment.BookingNumber, appointment.StartsAt,
-                    service?.NameAr ?? string.Empty, service?.NameEn ?? string.Empty);
-            }
+            var bookedService = services.FirstOrDefault(s => s.Id == liveBooking.ServiceId);
+            nearest = new NearestBooking(
+                liveBooking.BookingNumber, liveBooking.StartsAt,
+                bookedService?.NameAr ?? string.Empty, bookedService?.NameEn ?? string.Empty);
         }
 
         // The extractor may carry a phone or a name the patient typed in any state
@@ -268,6 +267,24 @@ public sealed class InboundProcessor
             bookingNumber = await CreateBookingAsync(conversation, patient, clinic, request, now, ct);
         }
 
+        // The bot told the patient the booking is cancelled, so the row must not stay
+        // live: cancel it and stop its reminder (instinct #2).
+        if (result.CancelsBookingNumber is { } cancelled && liveBooking is not null
+            && liveBooking.BookingNumber == cancelled)
+        {
+            liveBooking.Status = AppointmentStatus.Cancelled;
+            liveBooking.UpdatedAt = now;
+            var pendingReminders = await _db.ReminderOutbox
+                .Where(r => r.AppointmentId == liveBooking.Id && r.ProcessedAt == null)
+                .ToListAsync(ct);
+            foreach (var reminder in pendingReminders)
+            {
+                reminder.ProcessedAt = now; // never remind about a cancelled visit
+            }
+
+            _logger.LogInformation("Cancelled booking {Number} for this patient", cancelled);
+        }
+
         foreach (var evt in result.Events)
         {
             _db.ConversationEvents.Add(new ConversationEvent
@@ -294,12 +311,17 @@ public sealed class InboundProcessor
             facts = facts with { BookingNumber = bookingNumber };
         }
 
+        var planIndex = -1;
         foreach (var planned in result.Plan.Messages)
         {
+            planIndex++;
             var outbound = bookingNumber is null ? planned : WithBookingNumber(planned, bookingNumber);
             var (type, body) = Render(outbound);
 
-            if (facts is not null && !string.IsNullOrEmpty(body))
+            // Facts describe the PRIMARY reply only. A following message is a different
+            // thing (the pre-visit instructions) and must be sent as written, or the
+            // composer rewrites it into a second confirmation (instinct #8/#11).
+            if (facts is not null && planIndex == 0 && !string.IsNullOrEmpty(body))
             {
                 var composed = await _composer.ComposeAsync(facts, body, result.Language, ct);
                 if (composed is not null)
@@ -317,10 +339,20 @@ public sealed class InboundProcessor
                 }
             }
 
+            // Never repeat the previous message — but never leave the turn silent either:
+            // say something different instead of dropping the only reply (instinct #7).
             if (!string.IsNullOrEmpty(body) && body == lastOutboundBody)
             {
-                _logger.LogInformation("Suppressed a duplicate outbound message (same as the previous one)");
-                continue;
+                if (result.Plan.Messages.Count > 1)
+                {
+                    _logger.LogInformation("Dropped a duplicate message from a multi-message turn");
+                    continue;
+                }
+
+                body = BotMessages.Get("still_here", result.Language);
+                outbound = new TextMessage(body);
+                type = MessageType.Text;
+                _logger.LogInformation("Planned reply repeated the previous one; sent the fallback instead");
             }
 
             lastOutboundBody = body;

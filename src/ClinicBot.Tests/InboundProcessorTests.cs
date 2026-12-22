@@ -211,6 +211,84 @@ public class InboundProcessorTests
         await tx.RollbackAsync();
     }
 
+    /// <summary>
+    /// The exact sequence from the phone: book a slot, cancel it, then ask "حجزت؟".
+    /// The cancelled booking must be gone from the row AND from the lookup — it must
+    /// never come back as "أقرب موعد ليك".
+    /// </summary>
+    [Fact]
+    public async Task Book_then_cancel_then_ask_never_returns_the_cancelled_booking()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return; // local DB not configured — skip
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+
+        var clinic = new Clinic
+        {
+            Id = Guid.NewGuid(), Slug = Slug, NameAr = "ع", NameEn = "C", Timezone = "Asia/Dubai",
+            Currency = "AED", PhoneDisplay = "+000", AddressAr = "دبي", AddressEn = "Dubai",
+            SlotMinutes = 30, BookingHorizonDays = 7, MinLeadMinutes = 120, ReminderOffsetMinutes = 2,
+            IsDemo = true, CreatedAt = DateTime.UtcNow,
+        };
+        db.Clinics.Add(clinic);
+
+        var service = new Service
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, Code = "cleaning", NameAr = "تنظيف", NameEn = "Cleaning",
+            DescriptionAr = "x", DescriptionEn = "x", DurationMinutes = 30, PriceAmount = 250m,
+            IsActive = true, SortOrder = 1, CreatedAt = DateTime.UtcNow,
+        };
+        db.Services.Add(service);
+
+        var patient = new Patient
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, UserId = "EG.PROC.TEST", WaId = "201234567890",
+            Username = "Proc_Tester", PreferredLanguage = "ar", FirstSeenAt = DateTime.UtcNow, LastSeenAt = DateTime.UtcNow,
+        };
+        db.Patients.Add(patient);
+
+        var startUtc = DateTime.SpecifyKind(DateTime.UtcNow.Date.AddDays(2).AddHours(8), DateTimeKind.Utc);
+        var chosen = new[] { new OfferedSlot(startUtc, "السبت ١٠:٠٠", "Sat 10:00", "السبت ١٠:٠٠", "Sat 10:00") };
+        var conversation = new Conversation
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, PatientId = patient.Id,
+            State = ConversationState.AwaitingConfirm, Language = "ar", Status = ConversationStatus.Bot,
+            PendingServiceId = service.Id, OfferedSlots = JsonSerializer.Serialize(chosen),
+            CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        db.Conversations.Add(conversation);
+        await db.SaveChangesAsync();
+
+        // 1. book
+        await Processor(db).ProcessAsync(ButtonReply("book:confirm", "wamid.SEQ1"));
+        var appointment = await db.Appointments.SingleAsync(a => a.ClinicId == clinic.Id);
+        Assert.Equal(AppointmentStatus.Booked, appointment.Status);
+
+        // 2. cancel — the reply must name the booking, not claim "no booking"
+        await Processor(db).ProcessAsync(TextMsg("الغي الحجز", "wamid.SEQ2"));
+        await db.Entry(appointment).ReloadAsync();
+        Assert.Equal(AppointmentStatus.Cancelled, appointment.Status);
+        var cancelReply = await db.Messages
+            .Where(m => m.ConversationId == conversation.Id && m.Direction == MessageDirection.Out)
+            .OrderByDescending(m => m.CreatedAt).Select(m => m.Body).FirstAsync();
+        Assert.Contains(appointment.BookingNumber, cancelReply!);
+
+        // its reminder must not fire for a cancelled visit
+        Assert.False(await db.ReminderOutbox.AnyAsync(r => r.AppointmentId == appointment.Id && r.ProcessedAt == null));
+
+        // 3. "حجزت؟" must say there is none, never the cancelled row
+        await Processor(db).ProcessAsync(TextMsg("موعدي", "wamid.SEQ3"));
+        var lookupReply = await db.Messages
+            .Where(m => m.ConversationId == conversation.Id && m.Direction == MessageDirection.Out)
+            .OrderByDescending(m => m.CreatedAt).Select(m => m.Body).FirstAsync();
+        Assert.Equal(ClinicBot.Domain.Messaging.BotMessages.Get("my_appointment_none", "ar"), lookupReply);
+        Assert.DoesNotContain(appointment.BookingNumber, lookupReply!);
+
+        await tx.RollbackAsync();
+    }
+
     [Fact]
     public async Task A_composed_reply_replaces_the_botmessages_wording_on_the_wire()
     {
@@ -315,14 +393,18 @@ public class InboundProcessorTests
         db.Conversations.Add(conversation);
         await db.SaveChangesAsync();
 
-        // Two different unrecognized messages both plan the same "options" reply.
+        // Two different unrecognized messages both plan the same "options" reply. The
+        // repeat must not be sent — but the turn must not end in silence either, so a
+        // different fallback goes out instead (instinct #7).
         await Processor(db).ProcessAsync(TextMsg("ممم", "wamid.DUP1"));
         await Processor(db).ProcessAsync(TextMsg("ااا", "wamid.DUP2"));
 
         var outbound = await db.Messages
             .Where(m => m.ConversationId == conversation.Id && m.Direction == MessageDirection.Out)
-            .Select(m => m.Body).ToListAsync();
-        Assert.Single(outbound); // the identical second reply was suppressed
+            .OrderBy(m => m.CreatedAt).Select(m => m.Body).ToListAsync();
+        Assert.Equal(2, outbound.Count);                                   // never silent
+        Assert.NotEqual(outbound[0], outbound[1]);                         // never a repeat
+        Assert.Equal(BotMessages.Get("still_here", "ar"), outbound[1]);
 
         await tx.RollbackAsync();
     }

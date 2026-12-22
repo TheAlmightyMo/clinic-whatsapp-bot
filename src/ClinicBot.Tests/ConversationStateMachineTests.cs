@@ -612,14 +612,16 @@ public class ConversationStateMachineTests
         // the extractor wrongly proposes another service. A field already set may only
         // change when the message explicitly names a different one — so the service and
         // the price must be untouched. A wrong service = wrong price and wrong treatment.
+        // No offer is outstanding here, so the time resolves against real availability
+        // and the reply is a summary — which is where a flipped service would show.
         var turn = new ConversationTurn(
-            ConversationState.AwaitingSlot, "ar", 0, MessageType.Text,
+            ConversationState.AwaitingBookIntent, "ar", 0, MessageType.Text,
             new IntentResult(Intent.BookService, 0.9, "whitening",
                 RequestedDate: new DateOnly(2026, 12, 21), RequestedTime: new TimeOnly(14, 0)),
             "ar", Services, Clinic,
             PendingServiceId: CleaningId, WorkingHours: Hours(), BookedSlots: Array.Empty<BookedSlot>(),
             NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
-            OfferedSlots: new[] { Chosen() }, Text: "٢:٠٠"); // a bare time: names no service
+            Text: "٢:٠٠"); // a bare time: names no service
 
         var r = Machine.Handle(turn);
 
