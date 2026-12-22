@@ -13,6 +13,43 @@ const esc = (s) => (s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 const time = (iso) => iso ? new Date(iso).toLocaleTimeString("ar-EG", { hour: "2-digit", minute: "2-digit" }) : "";
 const badge = (text, cls) => `<span class="badge ${cls}">${esc(text)}</span>`;
 
+// Arabic labels for the status/delivery/state pills (the English keys stay as CSS classes for colour).
+const AR = {
+  status: { bot: "آلي", handoff: "محوّلة", closed: "مغلقة" },
+  state: { New: "جديدة", AwaitingService: "باختيار الخدمة", AwaitingBookIntent: "بتأكيد الرغبة", AwaitingSlot: "باختيار الموعد", AwaitingConfirm: "بتأكيد الحجز", Booked: "محجوزة", PostBooking: "بعد الحجز", Handoff: "محوّلة للفريق", Closed: "مغلقة" },
+  delivery: { queued: "في الانتظار", sent: "أُرسلت", delivered: "وصلت", read: "تمت القراءة", failed: "فشلت" },
+  sentBy: { bot: "البوت", agent: "موظف" },
+  apptStatus: { booked: "محجوز", cancelled: "ملغى", completed: "مكتمل", no_show: "لم يحضر" },
+  calendar: { pending: "قيد المزامنة", synced: "متزامن", failed: "فشل" },
+  reason: { patient_request: "طلب المريض", emergency: "طوارئ", unknown_twice: "عدم فهم متكرر", no_availability: "لا مواعيد متاحة", send_failure: "فشل الإرسال", medical_question: "سؤال طبي", insurance_not_accepted: "تأمين غير مقبول" },
+  intent: { greeting: "رسالة ترحيب", prices: "سؤال عن الأسعار", hours: "سؤال عن مواعيد العمل", location: "سؤال عن العنوان", slots_offered: "عرض المواعيد المتاحة", slot_selected: "اختيار موعد", my_appointment: "استعلام عن الحجز", insurance: "سؤال عن التأمين", unknown: "رسالة غير مفهومة", ask_service: "طلب اختيار الخدمة", cancelled: "إلغاء الحجز", more_slots_handoff: "طلب مساعدة في اختيار الوقت", thanks: "شكر" },
+};
+const tr = (map, key) => (key != null && AR[map] && AR[map][key]) || key || "";
+const snake = (s) => (s || "").replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+
+// Turn a raw timeline event into a human Arabic sentence.
+function timelineText(e) {
+  const d = e.detail || {};
+  switch (e.type) {
+    case "state_transition":
+      return (e.from && e.to) ? `انتقلت المحادثة من «${tr("state", e.from)}» إلى «${tr("state", e.to)}»` : "تغيّرت حالة المحادثة";
+    case "intent": {
+      const key = String(d.detail || "");
+      if (key.startsWith("service=")) return `عرض تفاصيل الخدمة: ${esc(key.slice(8))}`;
+      return AR.intent[key] || "رسالة من المريض";
+    }
+    case "booking": return `تم إنشاء الحجز ${esc(d.bookingNumber || "")}`.trim();
+    case "calendar": return d.status === "synced" ? "تمت مزامنة الموعد مع تقويم جوجل" : "تعذّرت مزامنة الموعد مع التقويم";
+    case "handoff": {
+      const r = AR.reason[snake(d.reason || d.detail || "")];
+      return `حُوّلت المحادثة للفريق${r ? " (" + r + ")" : ""}`;
+    }
+    case "agent_reply": return "ردّ موظف من اللوحة";
+    case "error": return "حدث خطأ";
+    default: return e.type;
+  }
+}
+
 let currentStatus = "";
 let selectedId = null;
 
@@ -22,7 +59,7 @@ async function loadHealth() {
   try {
     const h = await (await fetch("/health")).json();
     el.className = "health " + (h.status === "ok" ? "ok" : "degraded");
-    txt.textContent = `${h.status} · DB ${h.db ? "✓" : "✗"} · تقويم ${h.calendar ? "✓" : "✗"} · طابور ${h.queueDepth}`;
+    txt.textContent = `${h.status === "ok" ? "النظام يعمل" : "النظام متعثّر"} · قاعدة البيانات ${h.db ? "✓" : "✗"} · التقويم ${h.calendar ? "✓" : "✗"}`;
   } catch {
     el.className = "health down"; txt.textContent = "غير متصل";
   }
@@ -51,7 +88,7 @@ async function loadConversations() {
       return `<li data-id="${c.id}" class="${c.id === selectedId ? "sel" : ""}">
         <div class="name">${esc(c.patient.name || c.patient.maskedPhone || "مريض")}</div>
         <div class="snippet">${last}</div>
-        <div class="meta">${badge(c.status, c.status)}<span class="when">${esc(c.displayUpdatedAt || "")}</span></div>
+        <div class="meta">${badge(tr("status", c.status), c.status)}<span class="when">${esc(c.displayUpdatedAt || "")}</span></div>
       </li>`;
     }).join("") || `<li class="empty" style="padding:20px;color:#64748b">لا توجد محادثات</li>`;
     document.querySelectorAll("#convo-items li[data-id]").forEach((li) =>
@@ -65,13 +102,11 @@ async function selectConversation(id) {
   try {
     const c = await api("/api/conversations/" + id);
     const msgs = c.messages.map((m) =>
-      `<div class="msg ${m.direction}">${esc(m.body)}<span class="t">${time(m.at)} · ${esc(m.deliveryStatus || "")}${m.sentBy ? " · " + esc(m.sentBy) : ""}</span></div>`).join("");
+      `<div class="msg ${m.direction}">${esc(m.body)}<span class="t">${time(m.at)} · ${tr("delivery", m.deliveryStatus)}${m.sentBy ? " · " + tr("sentBy", m.sentBy) : ""}</span></div>`).join("");
     const appts = c.appointments.map((a) =>
-      `<div>${badge(a.bookingNumber, "state")} ${esc(a.displayStart)} · ${badge(a.calendarSync, a.calendarSync)}</div>`).join("") || "<div class='dt'>لا حجوزات</div>";
-    const tl = c.timeline.map((e) => {
-      const d = e.type === "state_transition" ? `${esc(e.from)} → ${esc(e.to)}` : (e.detail ? esc(JSON.stringify(e.detail)) : "");
-      return `<li><span class="ev">${esc(e.type)}</span> <span class="dt">${d} · ${time(e.at)}</span></li>`;
-    }).join("");
+      `<div>${badge(a.bookingNumber, "state")} ${esc(a.displayStart)} · ${badge(tr("calendar", a.calendarSync), a.calendarSync)}</div>`).join("") || "<div class='dt'>لا حجوزات</div>";
+    const tl = c.timeline.map((e) =>
+      `<li><span class="ev">${esc(timelineText(e))}</span> <span class="dt">${time(e.at)}</span></li>`).join("");
     const actions = c.status === "handoff"
       ? `<div class="actions">
            <textarea id="reply-text" placeholder="اكتب ردك للمريض…"></textarea>
@@ -86,7 +121,7 @@ async function selectConversation(id) {
     $("#convo-detail").innerHTML = `
       <div class="detail-head">
         <div class="who"><div class="name">${esc(c.patient?.name || "مريض")}</div><div class="phone">${esc(c.patient?.maskedPhone || c.patient?.waId || "")}</div></div>
-        <div>${badge(c.state, "state")} ${badge(c.status, c.status)}${c.handoffReason ? " " + badge(c.handoffReason, "handoff") : ""}</div>
+        <div>${badge(tr("state", c.state), "state")} ${badge(tr("status", c.status), c.status)}${c.handoffReason ? " " + badge(tr("reason", c.handoffReason), "handoff") : ""}</div>
       </div>
       <div class="section-title">الرسائل</div><div class="msgs">${msgs}</div>
       ${actions}
@@ -134,8 +169,8 @@ async function loadBookings() {
       <td class="mono">${esc(a.bookingNumber)}</td>
       <td>${esc(a.service ? a.service.nameAr : "")}</td>
       <td>${esc(a.displayStart)}</td>
-      <td>${badge(a.status, "state")}</td>
-      <td>${badge(a.calendarSync, a.calendarSync)}</td>
+      <td>${badge(tr("apptStatus", a.status), "state")}</td>
+      <td>${badge(tr("calendar", a.calendarSync), a.calendarSync)}</td>
       <td class="mono">${esc(a.patient.maskedPhone || "")}</td>
       <td>${a.reminderSentAt ? "✓" : "—"}</td></tr>`).join("");
     $("#bookings").innerHTML = `<table><thead><tr>

@@ -62,6 +62,8 @@ public sealed class DemoDataSeeder
         // --- Scenario 1: a completed booking, full timeline (SL-1001) ---
         var layla = NewPatient(clinic.Id, "EG.DEMO.LAYLA", "15550100001", "Layla_H", "Layla Hassan", now);
         var convA = NewConversation(clinic.Id, layla.Id, ConversationState.Booked, ConversationStatus.Bot, now);
+        convA.UpdatedAt = now.AddMinutes(-39);
+        convA.LastOutboundAt = now.AddMinutes(-39);
         _db.AddRange(layla, convA);
         AddMessage(convA.Id, MessageDirection.In, MessageType.Text, "السلام عليكم", DeliveryStatus.Read, SentBy.Bot, now.AddMinutes(-42));
         AddMessage(convA.Id, MessageDirection.Out, MessageType.Interactive, "أهلاً وسهلاً في عيادة سمايل لاين لطب الأسنان 🦷", DeliveryStatus.Read, SentBy.Bot, now.AddMinutes(-42).AddSeconds(2));
@@ -80,6 +82,8 @@ public sealed class DemoDataSeeder
         var convB = NewConversation(clinic.Id, omar.Id, ConversationState.Handoff, ConversationStatus.Handoff, now);
         convB.HandoffReason = HandoffReason.MedicalQuestion;
         convB.HandoffAt = now.AddMinutes(-8);
+        convB.UpdatedAt = now.AddMinutes(-8);
+        convB.LastOutboundAt = now.AddMinutes(-8);
         _db.AddRange(omar, convB);
         AddMessage(convB.Id, MessageDirection.In, MessageType.Text, "مساء الخير", DeliveryStatus.Read, SentBy.Bot, now.AddMinutes(-9));
         AddMessage(convB.Id, MessageDirection.In, MessageType.Text, "عندي ألم في ضرسي، محتاج أخد مضاد حيوي؟", DeliveryStatus.Read, SentBy.Bot, now.AddMinutes(-8).AddSeconds(-5));
@@ -90,6 +94,8 @@ public sealed class DemoDataSeeder
         // --- Scenario 3: a second upcoming booking so the list has depth (SL-1002) ---
         var sara = NewPatient(clinic.Id, "EG.DEMO.SARA", "15550100003", "Sara_M", "Sara Mahmoud", now);
         var convC = NewConversation(clinic.Id, sara.Id, ConversationState.Booked, ConversationStatus.Bot, now);
+        convC.UpdatedAt = now.AddMinutes(-127);
+        convC.LastOutboundAt = now.AddMinutes(-127);
         _db.AddRange(sara, convC);
         AddMessage(convC.Id, MessageDirection.Out, MessageType.Text, "تم تأكيد حجزك ✅\nرقم الحجز: SL-1002", DeliveryStatus.Delivered, SentBy.Bot, now.AddMinutes(-120));
         AddEvent(convC.Id, ConversationEventType.Booking, now.AddMinutes(-120), detail: new { bookingNumber = "SL-1002" });
