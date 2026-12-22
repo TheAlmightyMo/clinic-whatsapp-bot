@@ -529,4 +529,86 @@ public class ConversationStateMachineTests
         Assert.Equal(ConversationState.Booked, r.State);
         Assert.NotNull(r.Booking);
     }
+
+    // --- recording bug fixes (instinct #2) ---
+
+    [Fact]
+    public void Prices_is_answered_mid_confirm_and_keeps_the_booking() // #2b
+    {
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingConfirm, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.Prices, 0.8), "ar", Services, Clinic,
+            PendingServiceId: CleaningId, OfferedSlots: new[] { Chosen() }, Text: "طب الأسعار ايه طب");
+        var r = Machine.Handle(turn);
+        Assert.Equal(ConversationState.AwaitingConfirm, r.State);   // booking context kept
+        Assert.Contains("٢٥٠", Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages)).Body);
+        Assert.Equal(CleaningId, r.PendingServiceId);
+    }
+
+    [Fact]
+    public void Cancel_beats_a_clear_intent() // #2b precedence: cancel > clear intent
+    {
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingConfirm, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.Prices, 0.8), "ar", Services, Clinic,
+            PendingServiceId: CleaningId, OfferedSlots: new[] { Chosen() }, Text: "لا خلاص الغاء");
+        var r = Machine.Handle(turn);
+        Assert.Equal(ConversationState.AwaitingService, r.State);   // cancelled, not priced
+        Assert.Equal(BotMessages.Get("cancel_ack", "ar"), Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages)).Body);
+    }
+
+    [Fact]
+    public void Confirm_step_unrecognized_input_gives_options_not_a_repeat() // #2a
+    {
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingConfirm, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.Unknown, 0.0), "ar", Services, Clinic,
+            PendingServiceId: CleaningId, OfferedSlots: new[] { Chosen() }, Text: "ممم مش عارف يعني");
+        var r = Machine.Handle(turn);
+        Assert.Equal(ConversationState.AwaitingConfirm, r.State);
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Equal(BotMessages.Get("not_understood_confirm", "ar"), buttons.Body);
+        Assert.Equal("book:confirm", buttons.Buttons[0].Id);
+        Assert.Null(r.Booking);
+    }
+
+    [Fact]
+    public void Affirmative_in_slot_step_accepts_the_first_offer() // #2c
+    {
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingSlot, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.Unknown, 0.0), "ar", Services, Clinic,
+            PendingServiceId: CleaningId, WorkingHours: Hours(), BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            OfferedSlots: new[] { Chosen() }, Text: "طيب خليها");
+        var r = Machine.Handle(turn);
+        Assert.Equal(ConversationState.AwaitingConfirm, r.State);   // straight to the summary
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages)); // one message
+        Assert.Equal("book:confirm", buttons.Buttons[0].Id);
+    }
+
+    [Fact]
+    public void Unavailable_requested_time_names_the_nearest_not_a_silent_repeat() // #2d
+    {
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingSlot, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.Unknown, 0.0), "ar", Services, Clinic,
+            PendingServiceId: CleaningId, WorkingHours: Hours(), BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            OfferedSlots: new[] { Chosen() }, Text: "مفيش خمس؟");
+        var r = Machine.Handle(turn);
+        Assert.Equal(ConversationState.AwaitingSlot, r.State);
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.StartsWith("الوقت ده مش متاح", buttons.Body);        // says it's unavailable
+        Assert.Contains(Chosen().LabelAr, buttons.Body);           // names the nearest
+    }
+
+    [Fact]
+    public void Name_prefix_uses_only_the_first_word() // instinct #3
+    {
+        var r = Machine.Handle(FreeTextBook("cleaning", null, null, name: "Mahmood Mido"));
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Contains("Mahmood", buttons.Body);
+        Assert.DoesNotContain("Mahmood Mido", buttons.Body);
+    }
 }

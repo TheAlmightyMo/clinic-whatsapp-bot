@@ -85,6 +85,18 @@ public sealed class ConversationStateMachine
                 return MyAppointment(turn, lang); // T20
             case Intent.Insurance:
                 return HandleInsurance(turn, lang);
+
+            // Clear info intents, answered from ANY state (instinct #2b: precedence is
+            // cancel > clear intent > current-step input). State is kept, so asking a
+            // price mid-booking does not abandon the pending slot.
+            case Intent.Prices:
+                return Info(turn, lang, PricesList(turn, lang), "prices");
+            case Intent.Hours:
+                return Info(turn, lang, new TextMessage(BotMessages.Get("hours", lang)), "hours");
+            case Intent.Location:
+                return Info(turn, lang, new TextMessage(LocationText(turn, lang)), "location");
+            case Intent.Thanks:
+                return Info(turn, lang, new TextMessage(BotMessages.Get("thanks_ack", lang)), "thanks");
         }
 
         // Free-text booking from any state: "I want <service> [on <date>] [at <time>]".
@@ -124,24 +136,8 @@ public sealed class ConversationStateMachine
             case Intent.BookService:
                 return AskWhichService(turn, lang);
 
-            // One inbound -> one outbound. The services menu is NEVER appended to an
-            // answer (instinct #5); the patient types a service name or "book" to go on.
-            case Intent.Prices:
-                return Transition(turn, lang, ConversationState.AwaitingService, 0, null,
-                    OutboundPlan.Of(PricesList(turn, lang)), "prices");
-
-            case Intent.Hours:
-                return Transition(turn, lang, ConversationState.AwaitingService, 0, null,
-                    OutboundPlan.Of(new TextMessage(BotMessages.Get("hours", lang))), "hours");
-
-            case Intent.Location:
-                return Transition(turn, lang, ConversationState.AwaitingService, 0, null,
-                    OutboundPlan.Of(new TextMessage(LocationText(turn, lang))), "location");
-
-            case Intent.Thanks:
-                return Transition(turn, lang, ConversationState.AwaitingService, 0, null,
-                    OutboundPlan.Of(new TextMessage(BotMessages.Get("thanks_ack", lang))), "thanks");
-
+            // Prices / hours / location / thanks are handled globally (instinct #2b),
+            // so they are answered from any state, not just here.
             default:
                 return Unknown(turn, lang);
         }
@@ -190,16 +186,28 @@ public sealed class ConversationStateMachine
             return BookingSummary(turn, lang, offered[n - 1], FindPending(turn)); // T9 (E9: index must be within the stored offer)
         }
 
+        // Accepting the offered slot ("ok", "fine", "go ahead") -> straight to the
+        // summary, one message (instinct #2c).
+        if (IsAffirmative(turn.Text) && turn.OfferedSlots is { Count: > 0 } accepted)
+        {
+            return BookingSummary(turn, lang, accepted[0], FindPending(turn));
+        }
+
         // "More times" has no button (only three fit, all slots) — typing pages on. T10/T11.
         if (IsMoreTimesText(turn.Text))
         {
             return MoreTimes(turn, lang);
         }
 
-        // Any other tap or text: re-show the stored slots rather than dead-end.
-        if (turn.OfferedSlots is { Count: > 0 })
+        if (turn.OfferedSlots is { Count: > 0 } current)
         {
-            return ReofferStored(turn, lang, turn.OfferedSlots);
+            // A request for a time we never offered -> say it is not available and name
+            // the nearest real one, instead of silently re-sending the list (instinct #2d).
+            // Anything else -> guide, without repeating the identical offer.
+            return HasTimeHint(turn.Text)
+                ? ReofferWith(turn, lang, current,
+                    BotMessages.Get("time_not_offered", lang).Replace("{slot}", lang == "en" ? current[0].LabelEn : current[0].LabelAr))
+                : ReofferWith(turn, lang, current, BotMessages.Get("pick_a_slot", lang));
         }
 
         return Welcome(turn, lang);
@@ -255,16 +263,20 @@ public sealed class ConversationStateMachine
             case "book:cancel": // T15
                 return Cancel(turn, lang);
             default:
-                // The patient supplied the phone we asked for -> complete the booking.
-                if (turn.Intent.ProvidedPhone is not null)
+                // The patient supplied the phone we asked for, or clearly accepted -> book.
+                if (turn.Intent.ProvidedPhone is not null || IsAffirmative(turn.Text))
                 {
                     return Confirm(turn, lang);
                 }
 
-                // Re-show the summary while we still remember the chosen slot.
-                return turn.OfferedSlots is { Count: > 0 }
-                    ? BookingSummary(turn, lang, turn.OfferedSlots[0], FindPending(turn))
-                    : Welcome(turn, lang);
+                if (turn.OfferedSlots is not { Count: > 0 })
+                {
+                    return Welcome(turn, lang); // lost the chosen slot -> restart safely
+                }
+
+                // Unrecognized: one short line + the options, never a repeat of the
+                // confirmation that was already sent (instinct #2a).
+                return ConfirmOptions(turn, lang);
         }
     }
 
@@ -439,10 +451,11 @@ public sealed class ConversationStateMachine
         };
     }
 
-    private static TransitionResult ReofferStored(ConversationTurn turn, string lang, IReadOnlyList<OfferedSlot> offered)
+    // Re-show the stored slots under a given intro line (not the original offer header),
+    // so a clarification never reads as an identical repeat. The nearest slot is first.
+    private static TransitionResult ReofferWith(ConversationTurn turn, string lang, IReadOnlyList<OfferedSlot> offered, string intro)
     {
-        var header = BotMessages.Get("slots_offer_body", lang).Split('\n')[0];
-        var body = new StringBuilder(header);
+        var body = new StringBuilder(intro);
         var buttons = new List<ReplyButton>();
         for (var i = 0; i < offered.Count; i++)
         {
@@ -453,10 +466,81 @@ public sealed class ConversationStateMachine
         return new TransitionResult
         {
             State = ConversationState.AwaitingSlot, Status = ConversationStatus.Bot, UnknownStreak = 0,
-            PendingServiceId = turn.PendingServiceId, Language = lang,
+            PendingServiceId = turn.PendingServiceId, OfferedSlots = offered, SlotRound = turn.SlotRound, Language = lang,
             Plan = OutboundPlan.Of(new ButtonMessage(null, body.ToString(), null, buttons)),
             Events = Array.Empty<TransitionEvent>(),
         };
+    }
+
+    // An info answer (prices/hours/location/thanks) that keeps the current state and the
+    // booking context, so it can be given from any step (instinct #2b).
+    private static TransitionResult Info(ConversationTurn turn, string lang, OutboundMessage message, string detail) => new()
+    {
+        State = turn.CurrentState, Status = ConversationStatus.Bot, UnknownStreak = 0,
+        PendingServiceId = turn.PendingServiceId, Language = lang,
+        Plan = OutboundPlan.Of(message),
+        Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: detail) },
+    };
+
+    // Confirm step, unrecognized input: name the options without repeating the summary.
+    private static TransitionResult ConfirmOptions(ConversationTurn turn, string lang)
+    {
+        var buttons = new[]
+        {
+            new ReplyButton("book:confirm", BotMessages.Get("btn_confirm", lang)),
+            new ReplyButton("book:change", BotMessages.Get("btn_change_time", lang)),
+            new ReplyButton("book:cancel", BotMessages.Get("btn_cancel", lang)),
+        };
+
+        return new TransitionResult
+        {
+            State = ConversationState.AwaitingConfirm, Status = ConversationStatus.Bot, UnknownStreak = 0,
+            PendingServiceId = turn.PendingServiceId, OfferedSlots = turn.OfferedSlots, Language = lang,
+            Plan = OutboundPlan.Of(new ButtonMessage(null, BotMessages.Get("not_understood_confirm", lang), null, buttons)),
+            Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: "not_understood") },
+        };
+    }
+
+    private static readonly string[] AffirmativeEn =
+        { "ok", "okay", "yes", "yeah", "yep", "sure", "fine", "go ahead", "sounds good", "perfect", "great", "confirm", "book it", "that works", "works for me" };
+
+    private static readonly string[] AffirmativeAr =
+        { "تمام", "خليها", "ماشي", "اوك", "أوك", "اوكي", "أوكي", "حلو", "موافق", "ماشى", "يلا", "يالا", "أيوه", "ايوه", "اه ماشي", "كده تمام", "زينة" };
+
+    // A clear acceptance of what was just offered (never a cancel word; those win first).
+    private static bool IsAffirmative(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        var lower = text.ToLowerInvariant().Trim();
+        return Array.Exists(AffirmativeEn, lower.Contains) || Array.Exists(AffirmativeAr, text.Contains);
+    }
+
+    private static readonly string[] TimeWordsEn =
+        { "am", "pm", "morning", "afternoon", "evening", "o'clock", "oclock", "noon", "at " };
+
+    private static readonly string[] TimeWordsAr =
+        { "ساعة", "الساعة", "الساعه", "الصبح", "العصر", "الضهر", "الظهر", "بالليل", "مساء", "صباح",
+          "واحد", "اتنين", "اثنين", "تلات", "ثلاث", "اربع", "أربع", "خمس", "ست", "سبع", "تمان", "تسع", "عشر" };
+
+    // A request that names a time (digits, Arabic-Indic digits, or a clock/number word).
+    private static bool HasTimeHint(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        if (text.Any(char.IsDigit) || text.Any(c => c is >= '\u0660' and <= '\u0669'))
+        {
+            return true;
+        }
+
+        var lower = text.ToLowerInvariant();
+        return Array.Exists(TimeWordsEn, lower.Contains) || Array.Exists(TimeWordsAr, text.Contains);
     }
 
     private TransitionResult BookingSummary(ConversationTurn turn, string lang, OfferedSlot slot, Service? service)
@@ -720,11 +804,20 @@ public sealed class ConversationStateMachine
         Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: "ask_phone") },
     };
 
-    // The patient-facing named opener, only when we trust the name (instinct #4).
+    // The patient-facing named opener, only when we trust the name (instinct #4), and
+    // using the FIRST word only — "يا Mahmood" reads naturally; the full name reads like
+    // a database field (instinct #3).
     private static string NamePrefix(ConversationTurn turn, string lang)
-        => string.IsNullOrEmpty(turn.PatientName)
-            ? string.Empty
-            : BotMessages.Get("name_prefix", lang).Replace("{name}", turn.PatientName);
+    {
+        if (string.IsNullOrEmpty(turn.PatientName))
+        {
+            return string.Empty;
+        }
+
+        var parts = turn.PatientName.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var first = parts.Length > 0 ? parts[0] : turn.PatientName;
+        return BotMessages.Get("name_prefix", lang).Replace("{name}", first);
+    }
 
     private static readonly string[] CancelWordsEn =
         { "cancel", "forget it", "nevermind", "never mind", "no thanks", "not now", "drop it", "abort", "stop it" };

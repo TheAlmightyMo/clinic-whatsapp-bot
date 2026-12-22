@@ -124,6 +124,19 @@ public static class BotMessages
         ["ask_phone"] = new(
             "تمام. ممكن رقم تليفونك عشان نأكد الحجز؟",
             "Great. What's the best phone number to confirm your booking?"),
+        // Confirm step, unrecognized input: one short line + the options — never a repeat
+        // of the summary that was already sent.
+        ["not_understood_confirm"] = new(
+            "معلش، مش واضح. تحب تأكد الحجز، تغيّر الوقت، ولا تلغي؟",
+            "Sorry, I didn't catch that. Confirm the booking, change the time, or cancel?"),
+        // The patient asked for a time that was never offered: say so, name the nearest.
+        ["time_not_offered"] = new(
+            "الوقت ده مش متاح. أقرب موعد متاح: {slot}. اختر من المواعيد دي:",
+            "That time isn't available. The nearest is {slot}. Pick from these:"),
+        // Slot step, unrecognized input: guide without re-sending the identical list.
+        ["pick_a_slot"] = new(
+            "معلش، مش فاهم. اختر موعد من دول، أو اكتب «مواعيد تانية»:",
+            "Sorry, I didn't catch that. Pick one of these, or type \"other times\":"),
         ["more_slots_handoff"] = new(
             "تحب حد من الفريق يساعدك في اختيار الوقت؟",
             "Would you like someone from the team to help you pick a time?"),
