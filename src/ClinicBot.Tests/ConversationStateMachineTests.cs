@@ -137,6 +137,23 @@ public class ConversationStateMachineTests
     }
 
     [Fact]
+    public void T20_my_appointment_found_fills_number_label_and_name()
+    {
+        var turn = new ConversationTurn(
+            ConversationState.Booked, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.MyAppointment, 0.8), "ar", Services, Clinic,
+            NearestAppointment: new NearestBooking(
+                "SL-1003", new DateTime(2026, 12, 21, 8, 0, 0, DateTimeKind.Utc), "تنظيف الأسنان", "Scaling & polishing"));
+        var r = Machine.Handle(turn);
+        Assert.Equal(ConversationState.Booked, r.State); // T20 keeps state
+        var text = Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages)).Body;
+        Assert.Contains("SL-1003", text);
+        Assert.Contains("تنظيف الأسنان", text);
+        Assert.Contains("١٢:٠٠", text);                // 08:00 UTC -> 12:00 PM Dubai
+        Assert.DoesNotContain("{", text);              // no placeholder left unfilled
+    }
+
+    [Fact]
     public void Unsupported_media_replies_without_changing_state_or_streak()
     {
         var r = Run(ConversationState.AwaitingService, Intent.Unknown, streak: 1, type: MessageType.Image);

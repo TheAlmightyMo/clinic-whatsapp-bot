@@ -91,6 +91,18 @@ public sealed class SlotService
         return found.Skip(skip).Take(count).ToList();
     }
 
+    /// <summary>
+    /// Formats a stored UTC appointment time as the patient-facing label (ar/en) in
+    /// clinic time — same wording as an offered slot, so "my appointment" reads the
+    /// same as the confirmation did (T20).
+    /// </summary>
+    public (string Ar, string En) Label(DateTime startUtc, Clinic clinic)
+    {
+        var tz = ResolveTimeZone(clinic.Timezone);
+        var local = TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(startUtc, DateTimeKind.Utc), tz);
+        return (LabelAr(local), LabelEn(local));
+    }
+
     private static TimeZoneInfo ResolveTimeZone(string id)
     {
         try

@@ -114,6 +114,14 @@ public class InboundProcessorTests
         RawPayload = "{\"type\":\"interactive\"}", Timestamp = DateTimeOffset.UtcNow,
     };
 
+    private static InboundMessage TextMsg(string text, string id) => new()
+    {
+        PhoneNumberId = PhoneId, UserId = "EG.PROC.TEST", WaId = null,
+        Username = "Proc_Tester", ProfileName = "Proc Tester", WaMessageId = id,
+        Type = MessageType.Text, Text = text, ReplyId = null,
+        RawPayload = "{\"type\":\"text\"}", Timestamp = DateTimeOffset.UtcNow,
+    };
+
     [Fact]
     public async Task Confirm_writes_the_appointment_the_reminder_and_a_numbered_confirmation()
     {
@@ -182,6 +190,12 @@ public class InboundProcessorTests
 
         Assert.Equal(1, await db.ConversationEvents.CountAsync(
             e => e.ConversationId == conversation.Id && e.Type == ConversationEventType.Booking));
+
+        // T20: the confirmation told the patient to type "موعدي" — it must now find this booking.
+        await Processor(db).ProcessAsync(TextMsg("موعدي", "wamid.MINE"));
+        Assert.True(await db.Messages.AnyAsync(m =>
+            m.ConversationId == conversation.Id && m.Direction == MessageDirection.Out &&
+            m.Body!.Contains("أقرب موعد") && m.Body.Contains(appointment.BookingNumber)));
 
         await tx.RollbackAsync();
     }

@@ -159,9 +159,27 @@ public sealed class InboundProcessor
             .Select(a => new BookedSlot(a.StartsAt, a.EndsAt))
             .ToListAsync(ct);
 
+        // T20: only load when asked — the nearest upcoming booked appointment.
+        NearestBooking? nearest = null;
+        if (intent.Intent == Intent.MyAppointment)
+        {
+            var appointment = await _db.Appointments
+                .Where(a => a.PatientId == patient.Id && a.Status == AppointmentStatus.Booked && a.StartsAt >= now)
+                .OrderBy(a => a.StartsAt)
+                .FirstOrDefaultAsync(ct);
+            if (appointment is not null)
+            {
+                var service = services.FirstOrDefault(s => s.Id == appointment.ServiceId);
+                nearest = new NearestBooking(
+                    appointment.BookingNumber, appointment.StartsAt,
+                    service?.NameAr ?? string.Empty, service?.NameEn ?? string.Empty);
+            }
+        }
+
         var turn = new ConversationTurn(
             conversation.State, conversation.Language, conversation.UnknownStreak,
             message.Type, intent, language, services, clinic,
+            NearestAppointment: nearest,
             ReplyId: message.ReplyId,
             PendingServiceId: conversation.PendingServiceId,
             WorkingHours: workingHours,

@@ -6,6 +6,9 @@ using ClinicBot.Domain.Messaging;
 
 namespace ClinicBot.Domain.Conversation;
 
+/// <summary>The patient's nearest upcoming booked appointment, for "my appointment" (T20).</summary>
+public sealed record NearestBooking(string BookingNumber, DateTime StartUtc, string NameAr, string NameEn);
+
 /// <summary>Everything one turn needs to decide a transition.</summary>
 public sealed record ConversationTurn(
     ConversationState CurrentState,
@@ -16,7 +19,7 @@ public sealed record ConversationTurn(
     string DetectedLanguage,
     IReadOnlyList<Service> Services,
     Clinic Clinic,
-    Appointment? NearestAppointment = null,
+    NearestBooking? NearestAppointment = null,
     string? ReplyId = null,
     Guid? PendingServiceId = null,
     IReadOnlyList<WorkingHour>? WorkingHours = null,
@@ -477,9 +480,19 @@ public sealed class ConversationStateMachine
 
     private TransitionResult MyAppointment(ConversationTurn turn, string lang)
     {
-        OutboundMessage message = turn.NearestAppointment is null
-            ? new TextMessage(BotMessages.Get("my_appointment_none", lang))
-            : new TextMessage(BotMessages.Get("my_appointment_found", lang));
+        OutboundMessage message;
+        if (turn.NearestAppointment is { } booking)
+        {
+            var (labelAr, labelEn) = _slotService.Label(booking.StartUtc, turn.Clinic);
+            message = new TextMessage(BotMessages.Get("my_appointment_found", lang)
+                .Replace("{booking_number}", booking.BookingNumber)
+                .Replace("{slot_label}", lang == "en" ? labelEn : labelAr)
+                .Replace("{name}", lang == "en" ? booking.NameEn : booking.NameAr));
+        }
+        else
+        {
+            message = new TextMessage(BotMessages.Get("my_appointment_none", lang));
+        }
 
         return new TransitionResult
         {
