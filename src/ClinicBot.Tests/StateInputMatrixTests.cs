@@ -113,9 +113,15 @@ public class StateInputMatrixTests
             return "Handoff";
         }
 
+        // Bodies often have the slot list appended, so compare on the intro line.
+        static bool Intro(string body, string template)
+            => body.EndsWith(template, StringComparison.Ordinal)
+                || body.Contains(template.Split('{')[0], StringComparison.Ordinal);
+
         var first = r.Plan.Messages[0];
         return first switch
         {
+            ListMessage l when l.Body == BotMessages.Get("greeting_body", lang) => "Greeting",
             ListMessage => "ServicesMenu",
             TextMessage t when t.Body == BotMessages.Get("cancel_ack", lang) => "CancelAck",
             TextMessage t when t.Body == BotMessages.Get("ask_phone", lang) => "AskPhone",
@@ -126,12 +132,11 @@ public class StateInputMatrixTests
             ButtonMessage b when b.Body == BotMessages.Get("not_understood_confirm", lang)
                 || b.Body == BotMessages.Get("confirm_still_pending", lang) => "ConfirmOptions",
             ButtonMessage b when b.Body == BotMessages.Get("unknown_first", lang) => "Clarify",
-            ButtonMessage b when b.Body == BotMessages.Get("pick_a_slot", lang) => "PickASlot",
+            ButtonMessage b when Intro(b.Body, BotMessages.Get("pick_a_slot", lang)) => "PickASlot",
             ButtonMessage b when b.Body == BotMessages.Get("more_slots_handoff", lang) => "TeamHelpOffer",
             ButtonMessage b when b.Buttons.Any(x => x.Id == "book:confirm") => "BookingSummary",
             ButtonMessage b when b.Buttons.Any(x => x.Id.StartsWith("slot:", StringComparison.Ordinal))
-                => b.Body.StartsWith(BotMessages.Get("time_unavailable", lang).Split('{')[0], StringComparison.Ordinal)
-                    ? "TimeUnavailable" : "SlotsOffer",
+                => Intro(b.Body, BotMessages.Get("time_unavailable", lang)) ? "TimeUnavailable" : "SlotsOffer",
             ButtonMessage b when b.Buttons.Any(x => x.Id == "book:now") => "ServiceDetails",
             ButtonMessage b when b.Buttons.Any(x => x.Id.StartsWith("svc:", StringComparison.Ordinal)) => "ClarifyService",
             _ => "Other",
