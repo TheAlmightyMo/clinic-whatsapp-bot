@@ -27,6 +27,36 @@ public class RuleBasedIntentInterpreterTests
     [Fact] public void Thanks() => Assert.Equal(Intent.Thanks, Run("شكرا").Intent);
     [Fact] public void Unknown() => Assert.Equal(Intent.Unknown, Run("asdkjhasd").Intent);
 
+    private static readonly IReadOnlyList<string> Insurers = new[] { "Daman", "AXA", "Bupa" };
+
+    private static IntentResult RunIns(string text)
+        => RuleBasedIntentInterpreter.Interpret(
+            new InterpretRequest(text, null, "ar", ConversationState.AwaitingService, Services, Insurers));
+
+    [Fact]
+    public void Insurance_accepted_by_name()
+    {
+        var r = RunIns("هل بتقبلوا Daman؟");
+        Assert.Equal(Intent.Insurance, r.Intent);
+        Assert.Equal("Daman", r.MatchedInsurer);
+    }
+
+    [Fact]
+    public void Insurance_unaccepted_by_name_is_still_detected()
+    {
+        var r = RunIns("do you take Oman Insurance?");
+        Assert.Equal(Intent.Insurance, r.Intent);
+        Assert.Equal("Oman Insurance", r.MatchedInsurer);
+    }
+
+    [Fact]
+    public void Insurance_generic_has_no_insurer()
+    {
+        var r = RunIns("عندكم تأمين؟");
+        Assert.Equal(Intent.Insurance, r.Intent);
+        Assert.Null(r.MatchedInsurer);
+    }
+
     [Fact]
     public void Service_name_alone_is_service_inquiry()
     {

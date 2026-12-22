@@ -16,6 +16,12 @@ public class Clinic
     public int BookingHorizonDays { get; set; }
     public int MinLeadMinutes { get; set; }
     public int ReminderOffsetMinutes { get; set; }
+
+    /// <summary>Insurers the clinic accepts; the bot answers "do you take X?" from this.</summary>
+    public List<string> AcceptedInsurers { get; set; } = new();
+
+    /// <summary>The clinic's Google review link, sent in the post-visit review request.</summary>
+    public string? GoogleReviewLink { get; set; }
     public bool IsDemo { get; set; }
     public DateTime CreatedAt { get; set; }
 }

@@ -151,7 +151,7 @@ public sealed class InboundProcessor
 
         var keywords = services.Select(s => new ServiceKeyword(s.Code, s.NameAr, s.NameEn)).ToList();
         var intent = await _interpreter.InterpretAsync(
-            new InterpretRequest(message.Text ?? string.Empty, message.ReplyId, language, conversation.State, keywords), ct);
+            new InterpretRequest(message.Text ?? string.Empty, message.ReplyId, language, conversation.State, keywords, clinic.AcceptedInsurers), ct);
 
         var workingHours = await _db.WorkingHours.Where(w => w.ClinicId == clinic.Id).ToListAsync(ct);
         var booked = await _db.Appointments

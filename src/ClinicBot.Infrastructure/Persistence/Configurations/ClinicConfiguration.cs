@@ -25,6 +25,8 @@ public sealed class ClinicConfiguration : IEntityTypeConfiguration<Clinic>
         builder.Property(x => x.BookingHorizonDays).IsRequired().HasDefaultValue(7);
         builder.Property(x => x.MinLeadMinutes).IsRequired().HasDefaultValue(120);
         builder.Property(x => x.ReminderOffsetMinutes).IsRequired().HasDefaultValue(1440);
+        builder.Property(x => x.AcceptedInsurers).HasColumnType("text[]").IsRequired().HasDefaultValueSql("'{}'");
+        builder.Property(x => x.GoogleReviewLink);
         builder.Property(x => x.IsDemo).IsRequired().HasDefaultValue(true);
         builder.Property(x => x.CreatedAt).IsRequired();
 

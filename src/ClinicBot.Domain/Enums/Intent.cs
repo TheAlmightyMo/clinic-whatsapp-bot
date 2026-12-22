@@ -13,6 +13,7 @@ public enum Intent
     RequestHuman,
     Emergency,
     MedicalQuestion,
+    Insurance,
     Thanks,
     Unknown
 }

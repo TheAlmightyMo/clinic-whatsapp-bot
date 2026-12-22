@@ -17,12 +17,14 @@ public class ConversationStateMachineTests
         Slug = "smileline-dubai", NameAr = "ع", NameEn = "SmileLine", Timezone = "Asia/Dubai",
         Currency = "AED", PhoneDisplay = "+971 4 123 4567", AddressAr = "دبي", AddressEn = "Dubai",
         SlotMinutes = 30, MinLeadMinutes = 120, BookingHorizonDays = 7,
+        AcceptedInsurers = new() { "Daman", "AXA", "Bupa" },
+        GoogleReviewLink = "https://g.page/r/demo/review",
     };
 
     private static readonly List<Service> Services = new()
     {
         new Service { Id = CleaningId, Code = "cleaning", NameAr = "تنظيف الأسنان", NameEn = "Scaling & polishing", DescriptionAr = "إزالة الجير", DescriptionEn = "Scaling", DurationMinutes = 30, PriceAmount = 250, IsActive = true, SortOrder = 1 },
-        new Service { Id = WhiteningId, Code = "whitening", NameAr = "تبييض الأسنان", NameEn = "Teeth whitening", DescriptionAr = "تبييض", DescriptionEn = "Whitening", DurationMinutes = 60, PriceAmount = 900, IsActive = true, SortOrder = 2 },
+        new Service { Id = WhiteningId, Code = "whitening", NameAr = "تبييض الأسنان", NameEn = "Teeth whitening", DescriptionAr = "تبييض", DescriptionEn = "Whitening", DurationMinutes = 60, PriceAmount = 900, IsActive = true, SortOrder = 2, PreInstructionsAr = "تجنّب القهوة قبل الموعد ٢٤ ساعة.", PreInstructionsEn = "Avoid coffee 24h before." },
     };
 
     private static List<WorkingHour> Hours()
@@ -335,5 +337,53 @@ public class ConversationStateMachineTests
         Assert.Equal(2, r.Plan.Messages.Count);
         Assert.Equal(BotMessages.Get("cancel_ack", "ar"), Assert.IsType<TextMessage>(r.Plan.Messages[0]).Body);
         Assert.IsType<ListMessage>(r.Plan.Messages[1]);
+    }
+
+    // --- insurance (answered from the clinic's accepted list) ---
+
+    private static ConversationTurn InsuranceTurn(string? insurer) => new(
+        ConversationState.AwaitingService, "ar", 0, MessageType.Text,
+        new IntentResult(Intent.Insurance, 0.8, MatchedInsurer: insurer), "ar", Services, Clinic);
+
+    [Fact]
+    public void Insurance_accepted_answers_yes_and_keeps_state()
+    {
+        var r = Machine.Handle(InsuranceTurn("Daman"));
+        Assert.Equal(ConversationState.AwaitingService, r.State);
+        Assert.Contains("Daman", Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages)).Body);
+    }
+
+    [Fact]
+    public void Insurance_not_accepted_hands_off()
+    {
+        var r = Machine.Handle(InsuranceTurn("Oman Insurance"));
+        Assert.Equal(ConversationState.Handoff, r.State);
+        Assert.Equal(HandoffReason.PatientRequest, r.HandoffReason);
+        Assert.Contains("Oman Insurance", Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages)).Body);
+    }
+
+    [Fact]
+    public void Insurance_generic_lists_the_accepted_insurers()
+    {
+        var body = Assert.IsType<TextMessage>(Assert.Single(Machine.Handle(InsuranceTurn(null)).Plan.Messages)).Body;
+        Assert.Contains("Daman", body);
+        Assert.Contains("AXA", body);
+    }
+
+    [Fact]
+    public void Confirm_appends_pre_instructions_when_the_service_has_them()
+    {
+        var chosen = Chosen();
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingConfirm, "ar", 0, MessageType.Interactive,
+            new IntentResult(Intent.Unknown, 0.0), "ar", Services, Clinic,
+            ReplyId: "book:confirm", PendingServiceId: WhiteningId, WorkingHours: Hours(),
+            BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            OfferedSlots: new[] { chosen });
+        var r = Machine.Handle(turn);
+        Assert.Equal(ConversationState.Booked, r.State);
+        Assert.Equal(2, r.Plan.Messages.Count); // confirmation + pre-instructions
+        Assert.Contains("تعليمات قبل الموعد", Assert.IsType<TextMessage>(r.Plan.Messages[1]).Body);
     }
 }

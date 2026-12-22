@@ -70,6 +70,8 @@ public sealed class ConversationStateMachine
                 return Handoff(turn, lang, HandoffReason.PatientRequest, "handoff_notice");
             case Intent.MyAppointment:
                 return MyAppointment(turn, lang); // T20
+            case Intent.Insurance:
+                return HandleInsurance(turn, lang);
         }
 
         return turn.CurrentState switch
@@ -259,6 +261,14 @@ public sealed class ConversationStateMachine
             .Replace("{duration}", Num(service.DurationMinutes, lang))
             .Replace("{address}", lang == "en" ? turn.Clinic.AddressEn : turn.Clinic.AddressAr);
 
+        // Some services carry pre-visit instructions, sent right after the confirmation.
+        var messages = new List<OutboundMessage> { new TextMessage(body) };
+        var instructions = lang == "en" ? service.PreInstructionsEn : service.PreInstructionsAr;
+        if (!string.IsNullOrWhiteSpace(instructions))
+        {
+            messages.Add(new TextMessage(BotMessages.Get("pre_instructions", lang).Replace("{instructions}", instructions)));
+        }
+
         return new TransitionResult
         {
             State = ConversationState.Booked, Status = ConversationStatus.Bot, UnknownStreak = 0,
@@ -266,7 +276,7 @@ public sealed class ConversationStateMachine
             Booking = new BookingRequest(
                 service.Id, chosen.StartUtc, chosen.StartUtc.AddMinutes(service.DurationMinutes),
                 service.PriceAmount, turn.Clinic.Currency),
-            Plan = OutboundPlan.Of(new TextMessage(body)),
+            Plan = new OutboundPlan(messages),
             Events = new TransitionEvent[]
             {
                 new(ConversationEventType.StateTransition, turn.CurrentState.ToString(), ConversationState.Booked.ToString()),
@@ -501,6 +511,46 @@ public sealed class ConversationStateMachine
             Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: "my_appointment") },
         };
     }
+
+    private TransitionResult HandleInsurance(ConversationTurn turn, string lang)
+    {
+        var insurers = turn.Clinic.AcceptedInsurers;
+        var mentioned = turn.Intent.MatchedInsurer;
+
+        if (mentioned is not null)
+        {
+            var accepted = insurers.Any(i => string.Equals(i, mentioned, StringComparison.OrdinalIgnoreCase));
+            if (!accepted)
+            {
+                // Insurer we don't take -> hand off to the team.
+                var handoffBody = BotMessages.Get("insurance_not_accepted", lang).Replace("{insurer}", mentioned);
+                return new TransitionResult
+                {
+                    State = ConversationState.Handoff, Status = ConversationStatus.Handoff, HandoffReason = HandoffReason.PatientRequest,
+                    UnknownStreak = 0, PendingServiceId = turn.PendingServiceId, Language = lang,
+                    Plan = OutboundPlan.Of(new TextMessage(handoffBody)),
+                    Events = new TransitionEvent[]
+                    {
+                        new(ConversationEventType.StateTransition, turn.CurrentState.ToString(), ConversationState.Handoff.ToString()),
+                        new(ConversationEventType.Handoff, Detail: "insurance_not_accepted"),
+                    },
+                };
+            }
+
+            return InsuranceAnswer(turn, lang, BotMessages.Get("insurance_accepted", lang).Replace("{insurer}", mentioned));
+        }
+
+        // Generic "do you take insurance?" -> list what we accept.
+        return InsuranceAnswer(turn, lang, BotMessages.Get("insurance_list", lang).Replace("{insurers}", string.Join("، ", insurers)));
+    }
+
+    private static TransitionResult InsuranceAnswer(ConversationTurn turn, string lang, string body) => new()
+    {
+        State = turn.CurrentState, Status = ConversationStatus.Bot, UnknownStreak = 0,
+        PendingServiceId = turn.PendingServiceId, Language = lang,
+        Plan = OutboundPlan.Of(new TextMessage(body)),
+        Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: "insurance") },
+    };
 
     private TransitionResult Handoff(ConversationTurn turn, string lang, HandoffReason reason, string messageKey)
     {

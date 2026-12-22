@@ -30,6 +30,9 @@ public class Appointment
     public CalendarSync CalendarSync { get; set; } = CalendarSync.Pending;
     public string? CalendarError { get; set; }
     public DateTime? ReminderSentAt { get; set; }
+
+    /// <summary>When the post-visit Google review message was sent (null = not yet).</summary>
+    public DateTime? ReviewRequestedAt { get; set; }
     public DateTime CreatedAt { get; set; }
     public DateTime UpdatedAt { get; set; }
 }

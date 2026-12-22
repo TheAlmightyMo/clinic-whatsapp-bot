@@ -53,6 +53,13 @@ public sealed class RuleBasedIntentInterpreter : IIntentInterpreter
             return new IntentResult(Intent.Unknown, 0.0);
         }
 
+        // "Do you take X insurance?" takes priority — the state machine answers from the list.
+        var insurance = MatchInsurance(text, request.Insurers ?? Array.Empty<string>());
+        if (insurance.IsInsurance)
+        {
+            return new IntentResult(Intent.Insurance, 0.8, MatchedInsurer: insurance.Insurer);
+        }
+
         var serviceMatch = MatchService(text, request.Services);
 
         foreach (var (intent, words) in BeforeService)
@@ -94,6 +101,32 @@ public sealed class RuleBasedIntentInterpreter : IIntentInterpreter
         "book:team" => new IntentResult(Intent.RequestHuman, 1.0),
         _ => null, // flow buttons (book:now, slot:*, book:confirm ...) are routed by the state machine
     };
+
+    // Normalised: تأمين -> تامين, plus English words.
+    private static readonly string[] InsuranceKeywords = { "تامين", "التامين", "insurance", "insure", "covered", "coverage" };
+
+    // Common insurers, so we can recognise one the clinic does NOT accept (and hand off).
+    private static readonly string[] KnownInsurers =
+    {
+        "Daman", "AXA", "Bupa", "Cigna", "MetLife", "Sukoon", "NextCare", "Neuron", "Allianz", "Aetna",
+        "Oman Insurance", "Orient", "Watania", "Salama", "GIG", "Thiqa", "Takaful", "Adnic", "Nextcare",
+    };
+
+    private static (bool IsInsurance, string? Insurer) MatchInsurance(string normText, IReadOnlyList<string> accepted)
+    {
+        // The clinic's own list first (so the matched name compares against it), then the wider set.
+        foreach (var insurer in accepted.Concat(KnownInsurers))
+        {
+            var normInsurer = Normalize(insurer);
+            if (normInsurer.Length > 0 && normText.Contains(normInsurer, StringComparison.Ordinal))
+            {
+                return (true, insurer);
+            }
+        }
+
+        var hasKeyword = InsuranceKeywords.Any(k => normText.Contains(k, StringComparison.Ordinal));
+        return (hasKeyword, null);
+    }
 
     private static (string? Code, double Confidence) MatchService(string normText, IReadOnlyList<ServiceKeyword> services)
     {

@@ -5,6 +5,7 @@ using ClinicBot.Domain.Calendar;
 using ClinicBot.Domain.Conversation;
 using ClinicBot.Infrastructure.Calendar;
 using ClinicBot.Infrastructure.Reminders;
+using ClinicBot.Infrastructure.Reviews;
 using ClinicBot.Domain.Messaging;
 using ClinicBot.Infrastructure;
 using ClinicBot.Infrastructure.Persistence;
@@ -70,6 +71,10 @@ builder.Services.AddHostedService<InboundWorker>();
 // Appointment reminders (DATA_MODEL 2.8): a sweep every 30s sends what is due.
 builder.Services.AddScoped<ReminderDispatcher>();
 builder.Services.AddHostedService<ReminderWorker>();
+
+// Post-visit Google-review requests (reminder pattern): a sweep every 60s.
+builder.Services.AddScoped<ReviewDispatcher>();
+builder.Services.AddHostedService<ReviewWorker>();
 
 // Google Calendar sync (ARCHITECTURE.md section 6): the real service once a service
 // account is configured, the stub otherwise so the app still runs in dev.

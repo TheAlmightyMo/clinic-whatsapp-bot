@@ -14,5 +14,9 @@ public class Service
     public decimal PriceAmount { get; set; }
     public bool IsActive { get; set; }
     public int SortOrder { get; set; }
+
+    /// <summary>Optional pre-visit instructions sent with the confirmation (ar/en).</summary>
+    public string? PreInstructionsAr { get; set; }
+    public string? PreInstructionsEn { get; set; }
     public DateTime CreatedAt { get; set; }
 }

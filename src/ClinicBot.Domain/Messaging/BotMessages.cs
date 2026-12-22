@@ -108,6 +108,27 @@ public static class BotMessages
             "سؤالك طبي، والفريق هو اللي يقدر يساعدك فيه. حوّلت رسالتك لهم.",
             "That's a medical question — the clinic team can help. I've passed it to them."),
 
+        // insurance (bot answers "do you take X" from the clinic's list)
+        ["insurance_accepted"] = new(
+            "أيوه، بنقبل تأمين {insurer} ✅ تحب تحجز موعد؟",
+            "Yes, we accept {insurer} ✅ Would you like to book an appointment?"),
+        ["insurance_list"] = new(
+            "التأمينات اللي بنقبلها حاليًا:\n{insurers}\nلو تأمينك مش في القايمة، كلّمنا وهنشوفلك حل.",
+            "The insurers we currently accept:\n{insurers}\nIf yours isn't listed, message us and we'll help."),
+        ["insurance_not_accepted"] = new(
+            "معلش، {insurer} مش ضمن التأمينات اللي بنقبلها حاليًا. حوّلت طلبك للفريق وهيساعدوك.",
+            "Sorry, {insurer} isn't among the insurers we currently accept. I've passed you to the team — they'll help."),
+
+        // pre-treatment instructions (sent with the confirmation for some services)
+        ["pre_instructions"] = new(
+            "📋 تعليمات قبل الموعد:\n{instructions}",
+            "📋 Before your visit:\n{instructions}"),
+
+        // post-visit Google review request
+        ["review_request"] = new(
+            "نتمنى إنك استمتعت بزيارتك لعيادة سمايل لاين 😊\nياريت تشاركنا رأيك بتقييم على جوجل:\n{review_link}",
+            "We hope you enjoyed your visit to SmileLine 😊\nWe'd love your feedback — leave us a Google review:\n{review_link}"),
+
         // unknown_first buttons (4.9)
         ["btn_unknown_book"] = new("احجز", "Book"),
         ["btn_unknown_prices"] = new("الأسعار", "Prices"),
