@@ -59,6 +59,7 @@ builder.Services.Configure<LlmOptions>(builder.Configuration.GetSection(LlmOptio
 var interpreterKind = (builder.Configuration[$"{BotOptions.SectionName}:Interpreter"] ?? "rules").ToLowerInvariant();
 var llmApiKey = builder.Configuration[$"{LlmOptions.SectionName}:ApiKey"];
 var useLlm = interpreterKind is "llm" or "claude" or "gemini";
+var interpreterDescription = "rules";
 if (useLlm && !string.IsNullOrWhiteSpace(llmApiKey))
 {
     // Provider: an explicit Llm:Provider wins; otherwise infer from the interpreter
@@ -66,6 +67,8 @@ if (useLlm && !string.IsNullOrWhiteSpace(llmApiKey))
     var provider = (builder.Configuration[$"{LlmOptions.SectionName}:Provider"]
             ?? (interpreterKind == "claude" ? "anthropic" : "gemini"))
         .ToLowerInvariant();
+    var llmModel = builder.Configuration[$"{LlmOptions.SectionName}:Model"]
+        ?? (provider == "anthropic" ? "claude-haiku-5-5" : "gemini-flash-lite-latest");
     var llmTimeout = builder.Configuration.GetValue($"{LlmOptions.SectionName}:TimeoutSeconds", 20);
     var clientTimeout = TimeSpan.FromSeconds(llmTimeout + 5);
 
@@ -79,10 +82,15 @@ if (useLlm && !string.IsNullOrWhiteSpace(llmApiKey))
     }
 
     builder.Services.AddScoped<IIntentInterpreter, LlmIntentInterpreter>();
+    interpreterDescription = $"LLM (rules first, {provider}, model={llmModel})";
 }
 else
 {
     builder.Services.AddSingleton<IIntentInterpreter, RuleBasedIntentInterpreter>();
+    if (useLlm)
+    {
+        interpreterDescription = "rules (Bot:Interpreter selects an LLM but Llm:ApiKey is not set)";
+    }
 }
 
 builder.Services.AddSingleton<SlotService>();
@@ -143,6 +151,8 @@ builder.Services.AddControllers().AddJsonOptions(o =>
     o.JsonSerializerOptions.Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping);
 
 var app = builder.Build();
+
+app.Logger.LogInformation("Conversation interpreter: {Interpreter}", interpreterDescription);
 
 // Idempotent demo seed at startup (DATA_MODEL.md section 5): clinic, services,
 // working hours. A seed failure must not stop the API from starting.
