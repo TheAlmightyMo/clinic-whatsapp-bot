@@ -1,6 +1,7 @@
 using ClinicBot.Api.BackgroundServices;
 using ClinicBot.Domain.Booking;
 using ClinicBot.Domain.Conversation;
+using ClinicBot.Infrastructure.Reminders;
 using ClinicBot.Domain.Messaging;
 using ClinicBot.Infrastructure;
 using ClinicBot.Infrastructure.Persistence;
@@ -62,6 +63,10 @@ else
 
 builder.Services.AddScoped<InboundProcessor>();
 builder.Services.AddHostedService<InboundWorker>();
+
+// Appointment reminders (DATA_MODEL 2.8): a sweep every 30s sends what is due.
+builder.Services.AddScoped<ReminderDispatcher>();
+builder.Services.AddHostedService<ReminderWorker>();
 
 builder.Services.AddScoped<DemoSeeder>();
 
