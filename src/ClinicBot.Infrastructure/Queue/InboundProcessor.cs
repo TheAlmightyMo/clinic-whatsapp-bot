@@ -149,11 +149,35 @@ public sealed class InboundProcessor
             .OrderBy(s => s.SortOrder)
             .ToListAsync(ct);
 
-        var keywords = services.Select(s => new ServiceKeyword(s.Code, s.NameAr, s.NameEn)).ToList();
-        var intent = await _interpreter.InterpretAsync(
-            new InterpretRequest(message.Text ?? string.Empty, message.ReplyId, language, conversation.State, keywords, clinic.AcceptedInsurers), ct);
-
         var workingHours = await _db.WorkingHours.Where(w => w.ClinicId == clinic.Id).ToListAsync(ct);
+
+        // Context for the LLM extractor (ignored by the rule-based interpreter): the
+        // last few turns, the clinic's hours, and today's date in clinic time.
+        var recent = await _db.Messages
+            .Where(m => m.ConversationId == conversation.Id && m.Body != null)
+            .OrderByDescending(m => m.CreatedAt)
+            .Take(6)
+            .Select(m => new { m.Direction, m.Body })
+            .ToListAsync(ct);
+        recent.Reverse();
+        var recentLines = recent
+            .Select(m => (m.Direction == MessageDirection.In ? "patient: " : "bot: ") + m.Body)
+            .ToList();
+
+        var keywords = services
+            .Select(s => new ServiceKeyword(s.Code, s.NameAr, s.NameEn, s.PriceAmount, s.DurationMinutes))
+            .ToList();
+        var intent = await _interpreter.InterpretAsync(
+            new InterpretRequest(
+                message.Text ?? string.Empty, message.ReplyId, language, conversation.State, keywords,
+                clinic.AcceptedInsurers,
+                RecentMessages: recentLines,
+                ClinicName: clinic.NameEn,
+                HoursSummary: HoursSummary(workingHours),
+                Timezone: clinic.Timezone,
+                Today: ClinicToday(clinic)),
+            ct);
+
         var booked = await _db.Appointments
             .Where(a => a.ClinicId == clinic.Id && a.Status == AppointmentStatus.Booked && a.StartsAt >= now)
             .Select(a => new BookedSlot(a.StartsAt, a.EndsAt))
@@ -187,7 +211,9 @@ public sealed class InboundProcessor
             NowUtc: DateTimeOffset.UtcNow,
             SlotRound: conversation.SlotRound,
             OfferedSlots: ParseOfferedSlots(conversation.OfferedSlots),
-            Text: message.Text);
+            Text: message.Text,
+            // Only greet by name when it looks real (instinct #4); else stay neutral.
+            PatientName: PatientNameRules.LooksLikeReal(patient.ProfileName) ? patient.ProfileName : null);
 
         var result = _stateMachine.Handle(turn);
 
@@ -327,6 +353,30 @@ public sealed class InboundProcessor
 
     private static string? Detail(string? detail)
         => detail is null ? null : JsonSerializer.Serialize(new { detail });
+
+    private static readonly string[] DayNames = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+
+    private static string HoursSummary(IReadOnlyList<WorkingHour> hours)
+        => string.Join(", ", hours
+            .OrderBy(h => h.DayOfWeek)
+            .Select(h => h.IsClosed || h.OpensAt is null || h.ClosesAt is null
+                ? $"{DayNames[h.DayOfWeek]} closed"
+                : $"{DayNames[h.DayOfWeek]} {h.OpensAt.Value:HH\\:mm}-{h.ClosesAt.Value:HH\\:mm}"));
+
+    private static DateOnly ClinicToday(Clinic clinic)
+    {
+        TimeZoneInfo tz;
+        try
+        {
+            tz = TimeZoneInfo.FindSystemTimeZoneById(clinic.Timezone);
+        }
+        catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException)
+        {
+            tz = TimeZoneInfo.CreateCustomTimeZone("clinic", TimeSpan.FromHours(4), "Clinic", "Clinic");
+        }
+
+        return DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, tz).DateTime);
+    }
 
     private static IReadOnlyList<OfferedSlot>? ParseOfferedSlots(string? json)
     {

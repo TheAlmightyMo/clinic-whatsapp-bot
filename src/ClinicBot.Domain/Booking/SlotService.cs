@@ -92,6 +92,74 @@ public sealed class SlotService
     }
 
     /// <summary>
+    /// Validates a specific requested clinic-local start time against real
+    /// availability (the LLM proposes a time; this is the authority that confirms or
+    /// rejects it — the model never decides a slot). Returns the matching
+    /// <see cref="SlotOption"/> when the time is within the lead window and the booking
+    /// horizon, falls on an open working-hours slot boundary, fits the duration, and
+    /// overlaps no booking; otherwise null, and the caller offers the nearest slots.
+    /// </summary>
+    public SlotOption? FindAvailableSlotAt(
+        DateTime requestedLocal,
+        int durationMinutes,
+        IReadOnlyList<WorkingHour> workingHours,
+        IReadOnlyList<BookedSlot> bookedSlots,
+        Clinic clinic,
+        DateTimeOffset nowUtc)
+    {
+        if (clinic.SlotMinutes <= 0 || durationMinutes <= 0)
+        {
+            return null;
+        }
+
+        var tz = ResolveTimeZone(clinic.Timezone);
+        var nowLocal = TimeZoneInfo.ConvertTime(nowUtc, tz).DateTime;
+        var earliestLocal = nowLocal.AddMinutes(clinic.MinLeadMinutes);
+        if (requestedLocal < earliestLocal)
+        {
+            return null; // too soon (or in the past)
+        }
+
+        var daysAhead = (requestedLocal.Date - nowLocal.Date).TotalDays;
+        if (daysAhead < 0 || daysAhead > clinic.BookingHorizonDays)
+        {
+            return null; // outside the booking horizon
+        }
+
+        var dow = (short)(int)requestedLocal.DayOfWeek;
+        var hours = workingHours.FirstOrDefault(w => w.DayOfWeek == dow);
+        if (hours is null || hours.IsClosed || hours.OpensAt is null || hours.ClosesAt is null)
+        {
+            return null; // clinic closed that day
+        }
+
+        var opens = requestedLocal.Date + hours.OpensAt.Value.ToTimeSpan();
+        var closes = requestedLocal.Date + hours.ClosesAt.Value.ToTimeSpan();
+        var duration = TimeSpan.FromMinutes(durationMinutes);
+        if (requestedLocal < opens || requestedLocal + duration > closes)
+        {
+            return null; // outside opening hours
+        }
+
+        // Must land on a slot boundary (e.g. :00 / :30 for a 30-minute grid).
+        var minutesFromOpen = (requestedLocal - opens).TotalMinutes;
+        if (minutesFromOpen % clinic.SlotMinutes != 0)
+        {
+            return null;
+        }
+
+        var startUtc = TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(requestedLocal, DateTimeKind.Unspecified), tz);
+        var endUtc = startUtc.Add(duration);
+        if (bookedSlots.Any(b => startUtc < b.EndUtc && endUtc > b.StartUtc))
+        {
+            return null; // the requested time is taken
+        }
+
+        return new SlotOption(startUtc, endUtc,
+            LabelAr(requestedLocal), LabelEn(requestedLocal), ShortAr(requestedLocal), ShortEn(requestedLocal));
+    }
+
+    /// <summary>
     /// Formats a stored UTC appointment time as the patient-facing label (ar/en) in
     /// clinic time — same wording as an offered slot, so "my appointment" reads the
     /// same as the confirmation did (T20).

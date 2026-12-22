@@ -402,4 +402,105 @@ public class ConversationStateMachineTests
         Assert.Equal(2, r.Plan.Messages.Count); // confirmation + pre-instructions
         Assert.Contains("تعليمات قبل الموعد", Assert.IsType<TextMessage>(r.Plan.Messages[1]).Body);
     }
+
+    // --- Part B: conversational layer (cancel-always, free-text time, clarify, name) ---
+
+    private static ConversationTurn FreeTextBook(
+        string code, DateOnly? date, TimeOnly? time,
+        ConversationState state = ConversationState.AwaitingService, string? name = null)
+        => new(state, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.BookService, 0.9, code, RequestedDate: date, RequestedTime: time),
+            "ar", Services, Clinic,
+            WorkingHours: Hours(), BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero), // Mon 10:00 Dubai
+            Text: "عاوز احجز", PatientName: name);
+
+    [Fact]
+    public void Free_text_book_with_an_available_time_goes_straight_to_summary()
+    {
+        var r = Machine.Handle(FreeTextBook("cleaning", new DateOnly(2026, 12, 21), new TimeOnly(14, 0)));
+        Assert.Equal(ConversationState.AwaitingConfirm, r.State);
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Equal("book:confirm", buttons.Buttons[0].Id);
+        Assert.Equal(CleaningId, r.PendingServiceId);
+        Assert.NotNull(r.OfferedSlots); // the chosen slot is remembered for confirm
+    }
+
+    [Fact]
+    public void Free_text_book_with_an_unavailable_time_offers_nearest_and_says_so()
+    {
+        // 03:00 is before opening -> not available -> offer the nearest with a preface.
+        var r = Machine.Handle(FreeTextBook("cleaning", new DateOnly(2026, 12, 21), new TimeOnly(3, 0)));
+        Assert.Equal(ConversationState.AwaitingSlot, r.State);
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Equal("slot:1", buttons.Buttons[0].Id);
+        Assert.Contains(BotMessages.Get("time_unavailable", "ar"), buttons.Body);
+        Assert.Equal(CleaningId, r.PendingServiceId);
+    }
+
+    [Fact]
+    public void Free_text_book_without_a_time_offers_slots_for_the_service()
+    {
+        var r = Machine.Handle(FreeTextBook("cleaning", null, null));
+        Assert.Equal(ConversationState.AwaitingSlot, r.State);
+        Assert.Equal(CleaningId, r.PendingServiceId);
+        Assert.Equal(3, r.OfferedSlots!.Count);
+    }
+
+    [Fact]
+    public void Cancel_word_cancels_from_confirm_and_is_never_read_as_yes()
+    {
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingConfirm, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.Unknown, 0.0), "ar", Services, Clinic,
+            PendingServiceId: CleaningId, WorkingHours: Hours(), BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            OfferedSlots: new[] { Chosen() }, Text: "لا خلاص"); // a refusal, as free text
+        var r = Machine.Handle(turn);
+        Assert.Equal(ConversationState.AwaitingService, r.State);
+        Assert.Null(r.Booking);
+        Assert.Equal(BotMessages.Get("cancel_ack", "ar"), Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages)).Body);
+    }
+
+    [Fact]
+    public void Low_confidence_guess_asks_to_confirm_the_service_instead_of_a_menu()
+    {
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingService, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.Unknown, 0.3, ServiceCode: "cleaning"), "ar", Services, Clinic,
+            WorkingHours: Hours(), BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            Text: "اسناني بتوجعني من التلج");
+        var r = Machine.Handle(turn);
+        Assert.Equal(ConversationState.AwaitingService, r.State);
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Equal("svc:cleaning", buttons.Buttons[0].Id); // "yes" reuses the service-pick route
+        Assert.Contains("تنظيف", buttons.Body);               // names what we understood
+    }
+
+    [Fact]
+    public void A_real_name_is_used_in_the_booking_step()
+    {
+        var r = Machine.Handle(FreeTextBook("cleaning", null, null, name: "محمود"));
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Contains("محمود", buttons.Body);
+    }
+
+    [Fact]
+    public void FindAvailableSlotAt_rejects_a_taken_time_and_accepts_a_free_one()
+    {
+        var slots = new SlotService();
+        var now = new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero);
+        var mon14 = new DateTime(2026, 12, 21, 14, 0, 0); // Dubai local
+
+        var free = slots.FindAvailableSlotAt(mon14, 30, Hours(), Array.Empty<BookedSlot>(), Clinic, now);
+        Assert.NotNull(free);
+
+        var start = free!.StartUtc;
+        var taken = slots.FindAvailableSlotAt(mon14, 30, Hours(), new[] { new BookedSlot(start, start.AddMinutes(30)) }, Clinic, now);
+        Assert.Null(taken);
+
+        // 03:00 is before opening and the lead window -> never offered.
+        Assert.Null(slots.FindAvailableSlotAt(new DateTime(2026, 12, 21, 3, 0, 0), 30, Hours(), Array.Empty<BookedSlot>(), Clinic, now));
+    }
 }

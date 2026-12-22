@@ -27,7 +27,10 @@ public sealed record ConversationTurn(
     DateTimeOffset NowUtc = default,
     int SlotRound = 0,
     IReadOnlyList<OfferedSlot>? OfferedSlots = null,
-    string? Text = null);
+    string? Text = null,
+    // PatientName: the patient's name when it looks real (instinct #4); null otherwise,
+    // so templates stay neutral rather than greeting a username like "Mahmood_Mido25".
+    string? PatientName = null);
 
 /// <summary>
 /// The only place conversations.state changes (CONSTITUTION art. 6). Pure and
@@ -60,6 +63,13 @@ public sealed class ConversationStateMachine
             return Keep(turn, lang, OutboundPlan.Of(new TextMessage(BotMessages.Get("unsupported_media", lang))));
         }
 
+        // A refusal or a cancel word cancels, in every state — never read as agreement
+        // (instinct #6). The confirm step therefore cannot mistake "no, forget it" for yes.
+        if (IsCancel(turn))
+        {
+            return Cancel(turn, lang);
+        }
+
         switch (turn.Intent.Intent)
         {
             case Intent.Emergency:
@@ -72,6 +82,14 @@ public sealed class ConversationStateMachine
                 return MyAppointment(turn, lang); // T20
             case Intent.Insurance:
                 return HandleInsurance(turn, lang);
+        }
+
+        // Free-text booking from any state: "I want <service> [on <date>] [at <time>]".
+        // The LLM proposed the service and time; here the state machine is the authority
+        // that validates the time against real availability (instinct #2/#3).
+        if (turn.Intent.Intent == Intent.BookService && turn.Intent.ServiceCode is not null)
+        {
+            return BookRequested(turn, lang);
         }
 
         return turn.CurrentState switch
@@ -166,7 +184,7 @@ public sealed class ConversationStateMachine
             && int.TryParse(reply["slot:".Length..], out var n)
             && turn.OfferedSlots is { } offered && n >= 1 && n <= offered.Count)
         {
-            return BookingSummary(turn, lang, offered[n - 1]); // T9 (E9: index must be within the stored offer)
+            return BookingSummary(turn, lang, offered[n - 1], FindPending(turn)); // T9 (E9: index must be within the stored offer)
         }
 
         // "More times" has no button (only three fit, all slots) — typing pages on. T10/T11.
@@ -236,7 +254,7 @@ public sealed class ConversationStateMachine
             default:
                 // Re-show the summary while we still remember the chosen slot.
                 return turn.OfferedSlots is { Count: > 0 }
-                    ? BookingSummary(turn, lang, turn.OfferedSlots[0])
+                    ? BookingSummary(turn, lang, turn.OfferedSlots[0], FindPending(turn))
                     : Welcome(turn, lang);
         }
     }
@@ -327,10 +345,54 @@ public sealed class ConversationStateMachine
         return SlotsOffer(turn, lang, slots);
     }
 
-    private static TransitionResult SlotsOffer(
-        ConversationTurn turn, string lang, IReadOnlyList<SlotOption> slots, int round = 0, string headerKey = "slots_offer_body")
+    // Free-text booking: the patient named a service (and maybe a day/time). The LLM
+    // only proposed; here the state machine validates a requested time against real
+    // availability and either confirms it or offers the nearest slots (instinct #2/#3).
+    private TransitionResult BookRequested(ConversationTurn turn, string lang)
     {
-        var header = BotMessages.Get(headerKey, lang).Split('\n')[0];
+        var service = turn.Services.FirstOrDefault(s => s.Code == turn.Intent.ServiceCode);
+        if (service is null || turn.WorkingHours is null)
+        {
+            return Welcome(turn, lang); // nothing to book against -> services (no re-greet)
+        }
+
+        var booked = turn.BookedSlots ?? Array.Empty<BookedSlot>();
+
+        if (turn.Intent.RequestedDate is { } date && turn.Intent.RequestedTime is { } time)
+        {
+            var requestedLocal = date.ToDateTime(time);
+            var exact = _slotService.FindAvailableSlotAt(
+                requestedLocal, service.DurationMinutes, turn.WorkingHours, booked, turn.Clinic, turn.NowUtc);
+            if (exact is not null)
+            {
+                return BookingSummary(turn, lang, ToOffered(exact), service); // exact time is free
+            }
+
+            return OfferSlotsFor(turn, lang, service, "time_unavailable"); // state it, offer the nearest
+        }
+
+        return OfferSlotsFor(turn, lang, service); // service known, no specific time
+    }
+
+    private TransitionResult OfferSlotsFor(ConversationTurn turn, string lang, Service service, string? headerKey = null)
+    {
+        var slots = _slotService.NextSlots(
+            service.DurationMinutes, turn.WorkingHours!, turn.BookedSlots ?? Array.Empty<BookedSlot>(),
+            turn.Clinic, turn.NowUtc, count: 3);
+
+        return slots.Count == 0
+            ? HandoffNoAvailability(turn, lang)
+            : SlotsOffer(turn, lang, slots, 0, headerKey ?? "slots_offer_body", service.Id);
+    }
+
+    private static OfferedSlot ToOffered(SlotOption s)
+        => new(s.StartUtc, s.LabelAr, s.LabelEn, s.ShortAr, s.ShortEn);
+
+    private static TransitionResult SlotsOffer(
+        ConversationTurn turn, string lang, IReadOnlyList<SlotOption> slots, int round = 0,
+        string headerKey = "slots_offer_body", Guid? pendingServiceId = null)
+    {
+        var header = (round == 0 ? NamePrefix(turn, lang) : string.Empty) + BotMessages.Get(headerKey, lang).Split('\n')[0];
         var body = new StringBuilder(header);
         var buttons = new List<ReplyButton>();
         var offered = new List<OfferedSlot>();
@@ -347,7 +409,7 @@ public sealed class ConversationStateMachine
             State = ConversationState.AwaitingSlot,
             Status = ConversationStatus.Bot,
             UnknownStreak = 0,
-            PendingServiceId = turn.PendingServiceId,
+            PendingServiceId = pendingServiceId ?? turn.PendingServiceId,
             OfferedSlots = offered,
             SlotRound = round,
             Language = lang,
@@ -380,15 +442,14 @@ public sealed class ConversationStateMachine
         };
     }
 
-    private TransitionResult BookingSummary(ConversationTurn turn, string lang, OfferedSlot slot)
+    private TransitionResult BookingSummary(ConversationTurn turn, string lang, OfferedSlot slot, Service? service)
     {
-        var service = FindPending(turn);
         if (service is null)
         {
             return Welcome(turn, lang);
         }
 
-        var body = BotMessages.Get("booking_summary_body", lang)
+        var body = NamePrefix(turn, lang) + BotMessages.Get("booking_summary_body", lang)
             .Replace("{name}", Name(service, lang))
             .Replace("{slot_label}", lang == "en" ? slot.LabelEn : slot.LabelAr)
             .Replace("{duration}", Num(service.DurationMinutes, lang))
@@ -405,7 +466,7 @@ public sealed class ConversationStateMachine
         return new TransitionResult
         {
             State = ConversationState.AwaitingConfirm, Status = ConversationStatus.Bot, UnknownStreak = 0,
-            PendingServiceId = turn.PendingServiceId,
+            PendingServiceId = service.Id,
             OfferedSlots = new[] { slot }, // remember the chosen slot for the confirm step
             Language = lang,
             Plan = OutboundPlan.Of(new ButtonMessage(null, body, null, buttons)),
@@ -479,6 +540,17 @@ public sealed class ConversationStateMachine
                     new(ConversationEventType.Handoff, Detail: HandoffReason.UnknownTwice.ToString()),
                 },
             };
+        }
+
+        // Confidence gate: the LLM wasn't sure but guessed a service — name it and ask
+        // one yes/no question, instead of falling back to the menu (instinct #5).
+        if (turn.Intent.ServiceCode is { } code)
+        {
+            var guess = turn.Services.FirstOrDefault(s => s.Code == code);
+            if (guess is not null)
+            {
+                return ClarifyService(turn, lang, guess, streak);
+            }
         }
 
         var buttons = new[]
@@ -599,6 +671,56 @@ public sealed class ConversationStateMachine
         State = turn.CurrentState, Status = ConversationStatus.Bot, UnknownStreak = turn.UnknownStreak,
         Language = lang, Plan = plan, Events = Array.Empty<TransitionEvent>(),
     };
+
+    // "Did you mean X?" — one yes/no question that names the guess. Yes reuses the
+    // service-pick route (svc:code -> details); "something else" shows the services.
+    private static TransitionResult ClarifyService(ConversationTurn turn, string lang, Service guess, int streak)
+    {
+        var body = BotMessages.Get("clarify_service", lang).Replace("{name}", Name(guess, lang));
+        var buttons = new[]
+        {
+            new ReplyButton($"svc:{guess.Code}", BotMessages.Get("btn_yes", lang)),
+            new ReplyButton("book:new", BotMessages.Get("btn_something_else", lang)),
+        };
+
+        return new TransitionResult
+        {
+            State = ConversationState.AwaitingService, Status = ConversationStatus.Bot, UnknownStreak = streak,
+            PendingServiceId = guess.Id, Language = lang,
+            Plan = OutboundPlan.Of(new ButtonMessage(null, body, null, buttons)),
+            Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: "clarify_service") },
+        };
+    }
+
+    // The patient-facing named opener, only when we trust the name (instinct #4).
+    private static string NamePrefix(ConversationTurn turn, string lang)
+        => string.IsNullOrEmpty(turn.PatientName)
+            ? string.Empty
+            : BotMessages.Get("name_prefix", lang).Replace("{name}", turn.PatientName);
+
+    private static readonly string[] CancelWordsEn =
+        { "cancel", "forget it", "nevermind", "never mind", "no thanks", "not now", "drop it", "abort", "stop it" };
+
+    // Clear cancels/refusals only; bare roots that collide with ordinary words are left out.
+    private static readonly string[] CancelWordsAr =
+        { "الغاء", "إلغاء", "الغي", "ألغي", "إلغي", "كنسل", "مش عايز", "مش عاوز", "لا خلاص", "لأ خلاص", "خلاص بلاش", "لا شكرا", "لأ شكرا", "مش هكمل", "سيبها" };
+
+    /// <summary>A cancel button or a clear refusal/cancel phrase — never "yes" (instinct #6).</summary>
+    private static bool IsCancel(ConversationTurn turn)
+    {
+        if (turn.ReplyId == "book:cancel")
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(turn.Text))
+        {
+            return false;
+        }
+
+        var lower = turn.Text.ToLowerInvariant();
+        return Array.Exists(CancelWordsEn, lower.Contains) || Array.Exists(CancelWordsAr, turn.Text.Contains);
+    }
 
     private static Service? FindPending(ConversationTurn turn)
         => turn.PendingServiceId is { } id ? turn.Services.FirstOrDefault(s => s.Id == id) : null;

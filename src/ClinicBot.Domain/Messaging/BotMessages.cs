@@ -107,6 +107,23 @@ public static class BotMessages
         ["thanks_ack"] = new(
             "العفو 🌟 تحت أمرك في أي وقت.",
             "You're welcome 🌟 Anytime."),
+
+        // --- conversational layer (LLM extractor) ---
+        // Named opener, prepended to a booking step when we have a real patient name.
+        ["name_prefix"] = new("يا {name}، ", "{name}, "),
+        // The requested free-text time was not available — state it, then offer real ones.
+        ["time_unavailable"] = new(
+            "الوقت اللي طلبته مش متاح. دي أقرب المواعيد المتاحة:",
+            "The time you asked for isn't available. Here are the nearest open slots:"),
+        // Confidence gate: name what we understood and ask, instead of a menu.
+        ["clarify_service"] = new(
+            "فهمت إنك مهتم بـ {name}، صح؟",
+            "Just to confirm — you're interested in {name}?"),
+        ["btn_something_else"] = new("حاجة تانية", "Something else"),
+        // Asked only when the webhook carried no phone and none is on file.
+        ["ask_phone"] = new(
+            "تمام. ممكن رقم تليفونك عشان نأكد الحجز؟",
+            "Great. What's the best phone number to confirm your booking?"),
         ["more_slots_handoff"] = new(
             "تحب حد من الفريق يساعدك في اختيار الوقت؟",
             "Would you like someone from the team to help you pick a time?"),

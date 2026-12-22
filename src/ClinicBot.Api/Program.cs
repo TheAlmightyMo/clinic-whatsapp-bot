@@ -4,6 +4,7 @@ using ClinicBot.Domain.Booking;
 using ClinicBot.Domain.Calendar;
 using ClinicBot.Domain.Conversation;
 using ClinicBot.Infrastructure.Calendar;
+using ClinicBot.Infrastructure.Llm;
 using ClinicBot.Infrastructure.Reminders;
 using ClinicBot.Infrastructure.Reviews;
 using ClinicBot.Domain.Messaging;
@@ -50,8 +51,25 @@ builder.Services.AddSingleton<KeyedAsyncLock>();
 // front of the durable wa_message_id dedup in InboundProcessor.
 builder.Services.AddSingleton<ProcessedMessageTracker>();
 
-// Conversation brain (CONVERSATION_SPEC.md).
-builder.Services.AddSingleton<IIntentInterpreter, RuleBasedIntentInterpreter>();
+// Conversation brain (CONVERSATION_SPEC.md section 10). The interpreter is selectable
+// (ARCHITECTURE.md: Bot:Interpreter = rules | claude). The default is the rule-based
+// matcher; "claude" adds the LLM extractor on top (rules first, LLM only when the
+// rules are not confident) and needs an Llm:ApiKey. With no key it stays on rules.
+builder.Services.Configure<LlmOptions>(builder.Configuration.GetSection(LlmOptions.SectionName));
+var interpreterKind = builder.Configuration[$"{BotOptions.SectionName}:Interpreter"];
+var llmApiKey = builder.Configuration[$"{LlmOptions.SectionName}:ApiKey"];
+if (string.Equals(interpreterKind, "claude", StringComparison.OrdinalIgnoreCase)
+    && !string.IsNullOrWhiteSpace(llmApiKey))
+{
+    var llmTimeout = builder.Configuration.GetValue($"{LlmOptions.SectionName}:TimeoutSeconds", 20);
+    builder.Services.AddHttpClient<ILlmClient, AnthropicLlmClient>(c => c.Timeout = TimeSpan.FromSeconds(llmTimeout + 5));
+    builder.Services.AddScoped<IIntentInterpreter, LlmIntentInterpreter>();
+}
+else
+{
+    builder.Services.AddSingleton<IIntentInterpreter, RuleBasedIntentInterpreter>();
+}
+
 builder.Services.AddSingleton<SlotService>();
 builder.Services.AddSingleton<ConversationStateMachine>();
 
