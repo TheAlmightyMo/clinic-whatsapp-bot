@@ -1,5 +1,6 @@
 using System.Text.Json;
 using ClinicBot.Domain.Booking;
+using ClinicBot.Domain.Calendar;
 using ClinicBot.Domain.Common;
 using ClinicBot.Domain.Conversation;
 using ClinicBot.Domain.Entities;
@@ -30,6 +31,7 @@ public sealed class InboundProcessor
     private readonly ConversationStateMachine _stateMachine;
     private readonly IWhatsAppSender _sender;
     private readonly IReplyComposer _composer;
+    private readonly ICalendarService _calendar;
     private readonly ILogger<InboundProcessor> _logger;
 
     public InboundProcessor(
@@ -40,6 +42,7 @@ public sealed class InboundProcessor
         ConversationStateMachine stateMachine,
         IWhatsAppSender sender,
         IReplyComposer composer,
+        ICalendarService calendar,
         ILogger<InboundProcessor> logger)
     {
         _db = db;
@@ -49,6 +52,7 @@ public sealed class InboundProcessor
         _stateMachine = stateMachine;
         _sender = sender;
         _composer = composer;
+        _calendar = calendar;
         _logger = logger;
     }
 
@@ -280,6 +284,28 @@ public sealed class InboundProcessor
             foreach (var reminder in pendingReminders)
             {
                 reminder.ProcessedAt = now; // never remind about a cancelled visit
+            }
+
+            // Remove the clinic's calendar event, or that slot looks taken and gets
+            // double-booked. The local cancellation stands either way — the patient has
+            // already been told — and a failure is recorded for a retry or a manual fix.
+            if (!string.IsNullOrEmpty(liveBooking.GoogleEventId))
+            {
+                var removal = await _calendar.DeleteEventAsync(liveBooking.GoogleEventId, ct);
+                if (removal.Success)
+                {
+                    liveBooking.GoogleEventId = null;
+                    liveBooking.CalendarSync = CalendarSync.Synced;
+                    liveBooking.CalendarError = null;
+                }
+                else
+                {
+                    liveBooking.CalendarSync = CalendarSync.Failed;
+                    liveBooking.CalendarError = removal.Error;
+                    _logger.LogWarning(
+                        "Booking {Number} cancelled locally but its calendar event remains: {Error}",
+                        cancelled, removal.Error);
+                }
             }
 
             _logger.LogInformation("Cancelled booking {Number} for this patient", cancelled);

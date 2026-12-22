@@ -1,4 +1,5 @@
 using System.Text.Json;
+using ClinicBot.Domain.Calendar;
 using ClinicBot.Domain.Entities;
 using ClinicBot.Domain.Enums;
 using ClinicBot.Domain.Conversation;
@@ -63,7 +64,30 @@ public class InboundProcessorTests
             => Task.FromResult(_text);
     }
 
-    private static InboundProcessor Processor(AppDbContext db, IReplyComposer? composer = null)
+    /// <summary>Records calendar deletions, and can be told to fail like Google would.</summary>
+    private sealed class RecordingCalendar : ICalendarService
+    {
+        private readonly string? _deleteError;
+        public readonly List<string> Deleted = new();
+
+        public RecordingCalendar(string? deleteError = null) => _deleteError = deleteError;
+
+        public Task<CalendarSyncResult> CreateEventAsync(CalendarEvent calendarEvent, CancellationToken ct = default)
+            => Task.FromResult(CalendarSyncResult.Synced("evt-" + calendarEvent.BookingNumber));
+
+        public Task<CalendarSyncResult> DeleteEventAsync(string eventId, CancellationToken ct = default)
+        {
+            Deleted.Add(eventId);
+            return Task.FromResult(_deleteError is null
+                ? CalendarSyncResult.Synced(eventId)
+                : CalendarSyncResult.Failed(_deleteError));
+        }
+
+        public Task<bool> IsHealthyAsync(CancellationToken ct = default) => Task.FromResult(true);
+    }
+
+    private static InboundProcessor Processor(
+        AppDbContext db, IReplyComposer? composer = null, ICalendarService? calendar = null)
         => new(
             db,
             Options.Create(new BotOptions { ClinicSlug = Slug }),
@@ -72,6 +96,7 @@ public class InboundProcessorTests
             new ConversationStateMachine(new ClinicBot.Domain.Booking.SlotService()),
             new LoggingWhatsAppSender(NullLogger<LoggingWhatsAppSender>.Instance),
             composer ?? new NullReplyComposer(), // default: the specified wording, verbatim
+            calendar ?? new RecordingCalendar(),
             NullLogger<InboundProcessor>.Instance);
 
     [Fact]
@@ -285,6 +310,88 @@ public class InboundProcessorTests
             .OrderByDescending(m => m.CreatedAt).Select(m => m.Body).FirstAsync();
         Assert.Equal(ClinicBot.Domain.Messaging.BotMessages.Get("my_appointment_none", "ar"), lookupReply);
         Assert.DoesNotContain(appointment.BookingNumber, lookupReply!);
+
+        await tx.RollbackAsync();
+    }
+
+    /// <summary>
+    /// Cancelling removes the clinic's calendar event, so the slot does not stay blocked
+    /// and get double-booked. When Google fails, the cancellation still stands locally
+    /// and the failure is recorded.
+    /// </summary>
+    [Theory]
+    [InlineData(null)]                 // Google accepts the delete
+    [InlineData("calendar unreachable")] // Google fails
+    public async Task Cancelling_removes_the_calendar_event_and_stands_even_if_that_fails(string? deleteError)
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return; // local DB not configured — skip
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+
+        var clinic = new Clinic
+        {
+            Id = Guid.NewGuid(), Slug = Slug, NameAr = "ع", NameEn = "C", Timezone = "Asia/Dubai",
+            Currency = "AED", PhoneDisplay = "+000", AddressAr = "دبي", AddressEn = "Dubai",
+            SlotMinutes = 30, BookingHorizonDays = 7, MinLeadMinutes = 120, ReminderOffsetMinutes = 2,
+            IsDemo = true, CreatedAt = DateTime.UtcNow,
+        };
+        db.Clinics.Add(clinic);
+
+        var service = new Service
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, Code = "cleaning", NameAr = "تنظيف", NameEn = "Cleaning",
+            DescriptionAr = "x", DescriptionEn = "x", DurationMinutes = 30, PriceAmount = 250m,
+            IsActive = true, SortOrder = 1, CreatedAt = DateTime.UtcNow,
+        };
+        db.Services.Add(service);
+
+        var patient = new Patient
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, UserId = "EG.PROC.TEST", WaId = "201234567890",
+            Username = "Proc_Tester", PreferredLanguage = "ar", FirstSeenAt = DateTime.UtcNow, LastSeenAt = DateTime.UtcNow,
+        };
+        db.Patients.Add(patient);
+
+        var conversation = new Conversation
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, PatientId = patient.Id,
+            State = ConversationState.Booked, Language = "ar", Status = ConversationStatus.Bot,
+            PendingServiceId = service.Id, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        db.Conversations.Add(conversation);
+
+        var startUtc = DateTime.SpecifyKind(DateTime.UtcNow.Date.AddDays(2).AddHours(8), DateTimeKind.Utc);
+        var appointment = new Appointment
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, PatientId = patient.Id, ConversationId = conversation.Id,
+            ServiceId = service.Id, BookingNumber = "SL-9001", StartsAt = startUtc, EndsAt = startUtc.AddMinutes(30),
+            Status = AppointmentStatus.Booked, PriceAmount = 250m, Currency = "AED",
+            GoogleEventId = "evt-SL-9001", CalendarSync = CalendarSync.Synced,
+            CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        db.Appointments.Add(appointment);
+        await db.SaveChangesAsync();
+
+        var calendar = new RecordingCalendar(deleteError);
+        await Processor(db, calendar: calendar).ProcessAsync(TextMsg("الغي الحجز", "wamid.CAL1"));
+        await db.Entry(appointment).ReloadAsync();
+
+        Assert.Equal("evt-SL-9001", Assert.Single(calendar.Deleted)); // the event was removed
+        Assert.Equal(AppointmentStatus.Cancelled, appointment.Status); // cancellation stands either way
+
+        if (deleteError is null)
+        {
+            Assert.Null(appointment.GoogleEventId);
+            Assert.Equal(CalendarSync.Synced, appointment.CalendarSync);
+            Assert.Null(appointment.CalendarError);
+        }
+        else
+        {
+            Assert.Equal(CalendarSync.Failed, appointment.CalendarSync);
+            Assert.Equal(deleteError, appointment.CalendarError); // recorded for a retry
+        }
 
         await tx.RollbackAsync();
     }

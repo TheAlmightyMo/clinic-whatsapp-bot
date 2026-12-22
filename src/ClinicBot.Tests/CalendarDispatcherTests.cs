@@ -22,12 +22,19 @@ public class CalendarDispatcherTests
     {
         private readonly CalendarSyncResult _result;
         public readonly List<CalendarEvent> Events = new();
+        public readonly List<string> Deleted = new();
 
         public FakeCalendar(CalendarSyncResult result) => _result = result;
 
         public Task<CalendarSyncResult> CreateEventAsync(CalendarEvent calendarEvent, CancellationToken ct = default)
         {
             Events.Add(calendarEvent);
+            return Task.FromResult(_result);
+        }
+
+        public Task<CalendarSyncResult> DeleteEventAsync(string eventId, CancellationToken ct = default)
+        {
+            Deleted.Add(eventId);
             return Task.FromResult(_result);
         }
 

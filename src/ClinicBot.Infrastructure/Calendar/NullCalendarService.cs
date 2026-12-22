@@ -21,5 +21,11 @@ public sealed class NullCalendarService : ICalendarService
         return Task.FromResult(CalendarSyncResult.Synced("stub-" + Guid.NewGuid().ToString("N")));
     }
 
+    public Task<CalendarSyncResult> DeleteEventAsync(string eventId, CancellationToken ct = default)
+    {
+        _logger.LogInformation("[stub calendar] would delete event {EventId}", eventId);
+        return Task.FromResult(CalendarSyncResult.Synced(eventId));
+    }
+
     public Task<bool> IsHealthyAsync(CancellationToken ct = default) => Task.FromResult(true);
 }

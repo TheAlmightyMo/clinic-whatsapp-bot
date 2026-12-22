@@ -73,6 +73,33 @@ public sealed class GoogleCalendarService : ICalendarService, IDisposable
         }
     }
 
+    public async Task<CalendarSyncResult> DeleteEventAsync(string eventId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(eventId))
+        {
+            return CalendarSyncResult.Failed("no event id");
+        }
+
+        try
+        {
+            await _service.Events.Delete(_calendarId, eventId).ExecuteAsync(ct);
+            return CalendarSyncResult.Synced(eventId);
+        }
+        catch (GoogleApiException ex) when (ex.HttpStatusCode is System.Net.HttpStatusCode.NotFound
+            or System.Net.HttpStatusCode.Gone)
+        {
+            // Already gone is the outcome we wanted.
+            return CalendarSyncResult.Synced(eventId);
+        }
+        catch (Exception ex)
+        {
+            // The patient has already been told the booking is cancelled, so this must
+            // never throw: report it and let the local cancellation stand.
+            _logger.LogWarning(ex, "Google Calendar delete failed for event {EventId}", eventId);
+            return CalendarSyncResult.Failed(ex is GoogleApiException g ? g.Error?.Message ?? g.Message : ex.Message);
+        }
+    }
+
     private readonly SemaphoreSlim _healthLock = new(1, 1);
     private DateTime _healthCheckedUtc = DateTime.MinValue;
     private bool _healthy;

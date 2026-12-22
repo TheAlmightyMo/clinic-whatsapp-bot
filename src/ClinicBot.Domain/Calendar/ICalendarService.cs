@@ -28,6 +28,15 @@ public interface ICalendarService
 {
     Task<CalendarSyncResult> CreateEventAsync(CalendarEvent calendarEvent, CancellationToken ct = default);
 
+    /// <summary>
+    /// Removes a cancelled booking's event. A clinic calendar still showing a cancelled
+    /// appointment will have that slot double-booked, so this runs on every
+    /// cancellation. It never throws: the cancellation itself has already been promised
+    /// to the patient and must stand locally even if Google is unreachable — a failure
+    /// is reported so it can be retried or cleared by hand.
+    /// </summary>
+    Task<CalendarSyncResult> DeleteEventAsync(string eventId, CancellationToken ct = default);
+
     /// <summary>A light, cached reachability check for /health (ARCHITECTURE.md section 9).</summary>
     Task<bool> IsHealthyAsync(CancellationToken ct = default);
 }
