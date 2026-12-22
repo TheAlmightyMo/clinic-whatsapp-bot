@@ -88,7 +88,34 @@ public sealed class RuleBasedIntentInterpreter : IIntentInterpreter
             }
         }
 
-        return new IntentResult(Intent.Unknown, 0.0);
+        // A bare phone number the patient typed (e.g. when asked at confirmation) is
+        // carried through even without the LLM, so phone capture works in both modes.
+        return new IntentResult(Intent.Unknown, 0.0, ProvidedPhone: ExtractPhone(request.Text));
+    }
+
+    /// <summary>Returns a 9–15 digit run as a phone (latin + Arabic-Indic digits), else null.
+    /// Short numbers like a time ("5") or "17:00" never qualify.</summary>
+    private static string? ExtractPhone(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return null;
+        }
+
+        var sb = new StringBuilder();
+        foreach (var c in text)
+        {
+            if (c is >= '0' and <= '9')
+            {
+                sb.Append(c);
+            }
+            else if (c is >= '\u0660' and <= '\u0669')
+            {
+                sb.Append((char)('0' + (c - '\u0660')));
+            }
+        }
+
+        return sb.Length is >= 9 and <= 15 ? sb.ToString() : null;
     }
 
     private static IntentResult? FromReplyId(string replyId) => replyId switch

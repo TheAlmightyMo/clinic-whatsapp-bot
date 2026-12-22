@@ -150,8 +150,8 @@ public class InboundProcessorTests
 
         var patient = new Patient
         {
-            Id = Guid.NewGuid(), ClinicId = clinic.Id, UserId = "EG.PROC.TEST", Username = "Proc_Tester",
-            PreferredLanguage = "ar", FirstSeenAt = DateTime.UtcNow, LastSeenAt = DateTime.UtcNow,
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, UserId = "EG.PROC.TEST", WaId = "201234567890",
+            Username = "Proc_Tester", PreferredLanguage = "ar", FirstSeenAt = DateTime.UtcNow, LastSeenAt = DateTime.UtcNow,
         };
         db.Patients.Add(patient);
 
@@ -196,6 +196,70 @@ public class InboundProcessorTests
         Assert.True(await db.Messages.AnyAsync(m =>
             m.ConversationId == conversation.Id && m.Direction == MessageDirection.Out &&
             m.Body!.Contains("أقرب موعد") && m.Body.Contains(appointment.BookingNumber)));
+
+        await tx.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task No_phone_on_file_asks_for_the_number_then_books_when_it_is_sent()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return; // local DB not configured — skip
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+
+        var clinic = new Clinic
+        {
+            Id = Guid.NewGuid(), Slug = Slug, NameAr = "ع", NameEn = "C", Timezone = "Asia/Dubai",
+            Currency = "AED", PhoneDisplay = "+000", AddressAr = "دبي", AddressEn = "Dubai",
+            SlotMinutes = 30, BookingHorizonDays = 7, MinLeadMinutes = 120, ReminderOffsetMinutes = 2,
+            IsDemo = true, CreatedAt = DateTime.UtcNow,
+        };
+        db.Clinics.Add(clinic);
+
+        var service = new Service
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, Code = "cleaning", NameAr = "تنظيف", NameEn = "Cleaning",
+            DescriptionAr = "x", DescriptionEn = "x", DurationMinutes = 30, PriceAmount = 250m,
+            IsActive = true, SortOrder = 1, CreatedAt = DateTime.UtcNow,
+        };
+        db.Services.Add(service);
+
+        // No phone from the webhook (new privacy identity): WaId is null. The UserId
+        // must match the one the ButtonReply/TextMsg helpers send ("EG.PROC.TEST").
+        var patient = new Patient
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, UserId = "EG.PROC.TEST", Username = "Proc_Tester",
+            PreferredLanguage = "ar", FirstSeenAt = DateTime.UtcNow, LastSeenAt = DateTime.UtcNow,
+        };
+        db.Patients.Add(patient);
+
+        var startUtc = DateTime.SpecifyKind(DateTime.UtcNow.Date.AddDays(2).AddHours(8), DateTimeKind.Utc);
+        var chosen = new[] { new OfferedSlot(startUtc, "السبت ١٠:٠٠", "Sat 10:00", "السبت ١٠:٠٠", "Sat 10:00") };
+        var conversation = new Conversation
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, PatientId = patient.Id,
+            State = ConversationState.AwaitingConfirm, Language = "ar", Status = ConversationStatus.Bot,
+            PendingServiceId = service.Id, OfferedSlots = JsonSerializer.Serialize(chosen),
+            CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        db.Conversations.Add(conversation);
+        await db.SaveChangesAsync();
+
+        // Confirm with no phone on file -> the bot asks, nothing is booked yet.
+        await Processor(db).ProcessAsync(ButtonReply("book:confirm", "wamid.NOPHONE1"));
+        Assert.Equal(0, await db.Appointments.CountAsync(a => a.ClinicId == clinic.Id));
+        var asked = await db.Messages
+            .Where(m => m.ConversationId == conversation.Id && m.Direction == MessageDirection.Out)
+            .OrderByDescending(m => m.CreatedAt).FirstAsync();
+        Assert.Equal(ClinicBot.Domain.Messaging.BotMessages.Get("ask_phone", "ar"), asked.Body);
+
+        // The patient sends the number -> it is stored and the booking completes.
+        await Processor(db).ProcessAsync(TextMsg("201234567890", "wamid.NOPHONE2"));
+        var appointment = await db.Appointments.SingleAsync(a => a.ClinicId == clinic.Id);
+        Assert.Equal(AppointmentStatus.Booked, appointment.Status);
+        Assert.Equal("201234567890", (await db.Patients.FirstAsync(p => p.Id == patient.Id)).WaId);
 
         await tx.RollbackAsync();
     }

@@ -297,13 +297,14 @@ public class ConversationStateMachineTests
         new DateTime(2026, 12, 21, 8, 0, 0, DateTimeKind.Utc),
         "الاثنين ٢١ ديسمبر، ١٢:٠٠ مساءً", "Mon 21 December, 12:00 PM", "الاثنين ١٢:٠٠", "Mon 12:00");
 
-    private static ConversationTurn ConfirmTurn(string replyId, IReadOnlyList<OfferedSlot>? offered, IReadOnlyList<BookedSlot>? booked = null)
+    private static ConversationTurn ConfirmTurn(
+        string replyId, IReadOnlyList<OfferedSlot>? offered, IReadOnlyList<BookedSlot>? booked = null, bool phoneMissing = false)
         => new(ConversationState.AwaitingConfirm, "ar", 0, MessageType.Interactive,
             new IntentResult(Intent.Unknown, 0.0), "ar", Services, Clinic,
             ReplyId: replyId, PendingServiceId: CleaningId, WorkingHours: Hours(),
             BookedSlots: booked ?? Array.Empty<BookedSlot>(),
             NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
-            OfferedSlots: offered);
+            OfferedSlots: offered, PhoneMissing: phoneMissing);
 
     [Fact]
     public void T13_confirm_asks_the_caller_to_book_and_leaves_the_number_placeholder()
@@ -502,5 +503,30 @@ public class ConversationStateMachineTests
 
         // 03:00 is before opening and the lead window -> never offered.
         Assert.Null(slots.FindAvailableSlotAt(new DateTime(2026, 12, 21, 3, 0, 0), 30, Hours(), Array.Empty<BookedSlot>(), Clinic, now));
+    }
+
+    [Fact]
+    public void Confirm_without_a_phone_asks_for_it_and_does_not_book()
+    {
+        var r = Machine.Handle(ConfirmTurn("book:confirm", new[] { Chosen() }, phoneMissing: true));
+        Assert.Equal(ConversationState.AwaitingConfirm, r.State);
+        Assert.Null(r.Booking);
+        Assert.Equal(BotMessages.Get("ask_phone", "ar"), Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages)).Body);
+        Assert.NotNull(r.OfferedSlots); // chosen slot kept until the number arrives
+    }
+
+    [Fact]
+    public void A_phone_typed_at_confirm_completes_the_booking()
+    {
+        // The extractor returned the number (processor stored it -> PhoneMissing false).
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingConfirm, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.Unknown, 0.0, ProvidedPhone: "201234567890"), "ar", Services, Clinic,
+            PendingServiceId: CleaningId, WorkingHours: Hours(), BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            OfferedSlots: new[] { Chosen() }, Text: "201234567890", PhoneMissing: false);
+        var r = Machine.Handle(turn);
+        Assert.Equal(ConversationState.Booked, r.State);
+        Assert.NotNull(r.Booking);
     }
 }

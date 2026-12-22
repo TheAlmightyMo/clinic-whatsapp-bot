@@ -30,7 +30,10 @@ public sealed record ConversationTurn(
     string? Text = null,
     // PatientName: the patient's name when it looks real (instinct #4); null otherwise,
     // so templates stay neutral rather than greeting a username like "Mahmood_Mido25".
-    string? PatientName = null);
+    string? PatientName = null,
+    // PhoneMissing: no usable phone on file (WaId null and none supplied yet). The
+    // confirmation step then asks for it in one sentence (instinct #1/#2) — no new state.
+    bool PhoneMissing = false);
 
 /// <summary>
 /// The only place conversations.state changes (CONSTITUTION art. 6). Pure and
@@ -252,6 +255,12 @@ public sealed class ConversationStateMachine
             case "book:cancel": // T15
                 return Cancel(turn, lang);
             default:
+                // The patient supplied the phone we asked for -> complete the booking.
+                if (turn.Intent.ProvidedPhone is not null)
+                {
+                    return Confirm(turn, lang);
+                }
+
                 // Re-show the summary while we still remember the chosen slot.
                 return turn.OfferedSlots is { Count: > 0 }
                     ? BookingSummary(turn, lang, turn.OfferedSlots[0], FindPending(turn))
@@ -272,6 +281,14 @@ public sealed class ConversationStateMachine
         if (IsTaken(chosen.StartUtc, service.DurationMinutes, turn.BookedSlots))
         {
             return SlotTaken(turn, lang);
+        }
+
+        // Required fields are all checked the same way; ask for any still missing in one
+        // sentence (instinct #2). Service and time are present here, so the one that can
+        // be outstanding is the phone, when the webhook carried no number.
+        if (turn.PhoneMissing)
+        {
+            return AskPhone(turn, lang);
         }
 
         // Everything but {booking_number} is filled; the caller fills that once the DB assigns it.
@@ -691,6 +708,17 @@ public sealed class ConversationStateMachine
             Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: "clarify_service") },
         };
     }
+
+    // Ask for the one required field we still lack, staying on the confirm step and
+    // keeping the chosen slot (instinct #1/#2). The extractor picks the number up from
+    // the patient's next message, which completes the booking — no waiting state.
+    private static TransitionResult AskPhone(ConversationTurn turn, string lang) => new()
+    {
+        State = ConversationState.AwaitingConfirm, Status = ConversationStatus.Bot, UnknownStreak = 0,
+        PendingServiceId = turn.PendingServiceId, OfferedSlots = turn.OfferedSlots, Language = lang,
+        Plan = OutboundPlan.Of(new TextMessage(BotMessages.Get("ask_phone", lang))),
+        Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: "ask_phone") },
+    };
 
     // The patient-facing named opener, only when we trust the name (instinct #4).
     private static string NamePrefix(ConversationTurn turn, string lang)

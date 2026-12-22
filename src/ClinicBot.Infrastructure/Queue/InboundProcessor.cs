@@ -200,6 +200,21 @@ public sealed class InboundProcessor
             }
         }
 
+        // The extractor may carry a phone or a name the patient typed in any state
+        // (instinct #1). A phone fills WaId only when the webhook gave none (the webhook
+        // number is authoritative); a stated real name corrects the stored one. Both are
+        // persisted with the turn below. Phone then becomes a required field like service
+        // and time: if still missing, the confirmation step asks for it.
+        if (intent.ProvidedPhone is { } providedPhone && string.IsNullOrEmpty(patient.WaId))
+        {
+            patient.WaId = providedPhone;
+        }
+
+        if (intent.ProvidedName is { } providedName && PatientNameRules.LooksLikeReal(providedName))
+        {
+            patient.ProfileName = providedName;
+        }
+
         var turn = new ConversationTurn(
             conversation.State, conversation.Language, conversation.UnknownStreak,
             message.Type, intent, language, services, clinic,
@@ -213,7 +228,9 @@ public sealed class InboundProcessor
             OfferedSlots: ParseOfferedSlots(conversation.OfferedSlots),
             Text: message.Text,
             // Only greet by name when it looks real (instinct #4); else stay neutral.
-            PatientName: PatientNameRules.LooksLikeReal(patient.ProfileName) ? patient.ProfileName : null);
+            PatientName: PatientNameRules.LooksLikeReal(patient.ProfileName) ? patient.ProfileName : null,
+            // No usable phone -> the confirm step asks for it (instinct #1/#2).
+            PhoneMissing: string.IsNullOrEmpty(patient.WaId));
 
         var result = _stateMachine.Handle(turn);
 
