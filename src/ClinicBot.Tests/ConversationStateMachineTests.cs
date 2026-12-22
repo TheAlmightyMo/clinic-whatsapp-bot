@@ -253,4 +253,70 @@ public class ConversationStateMachineTests
         Assert.Equal(ConversationState.Handoff, r.State);
         Assert.Equal(HandoffReason.NoAvailability, r.HandoffReason);
     }
+
+    // --- Session 7: confirm / change / cancel (T13-T15) ---
+
+    private static OfferedSlot Chosen() => new(
+        new DateTime(2026, 12, 21, 8, 0, 0, DateTimeKind.Utc),
+        "الاثنين ٢١ ديسمبر، ١٢:٠٠ مساءً", "Mon 21 December, 12:00 PM", "الاثنين ١٢:٠٠", "Mon 12:00");
+
+    private static ConversationTurn ConfirmTurn(string replyId, IReadOnlyList<OfferedSlot>? offered, IReadOnlyList<BookedSlot>? booked = null)
+        => new(ConversationState.AwaitingConfirm, "ar", 0, MessageType.Interactive,
+            new IntentResult(Intent.Unknown, 0.0), "ar", Services, Clinic,
+            ReplyId: replyId, PendingServiceId: CleaningId, WorkingHours: Hours(),
+            BookedSlots: booked ?? Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            OfferedSlots: offered);
+
+    [Fact]
+    public void T13_confirm_asks_the_caller_to_book_and_leaves_the_number_placeholder()
+    {
+        var chosen = Chosen();
+        var r = Machine.Handle(ConfirmTurn("book:confirm", new[] { chosen }));
+        Assert.Equal(ConversationState.Booked, r.State);
+        Assert.NotNull(r.Booking);
+        Assert.Equal(CleaningId, r.Booking!.ServiceId);
+        Assert.Equal(chosen.StartUtc, r.Booking.StartUtc);
+        Assert.Equal(chosen.StartUtc.AddMinutes(30), r.Booking.EndUtc); // cleaning is 30 min
+        Assert.Equal(250m, r.Booking.PriceAmount);
+        Assert.Equal("AED", r.Booking.Currency);
+        var text = Assert.IsType<TextMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Contains("{booking_number}", text.Body); // caller fills it after the DB assigns one
+        Assert.Contains("الاثنين", text.Body);           // the confirmed slot label
+    }
+
+    [Fact]
+    public void T12_confirm_when_the_slot_was_just_taken_reoffers_fresh_slots()
+    {
+        var chosen = Chosen();
+        var booked = new[] { new BookedSlot(chosen.StartUtc, chosen.StartUtc.AddMinutes(30)) };
+        var r = Machine.Handle(ConfirmTurn("book:confirm", new[] { chosen }, booked));
+        Assert.Equal(ConversationState.AwaitingSlot, r.State);
+        Assert.Null(r.Booking);
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Equal("slot:1", buttons.Buttons[0].Id);
+        Assert.StartsWith(BotMessages.Get("slot_taken", "ar"), buttons.Body);
+    }
+
+    [Fact]
+    public void T14_change_time_returns_three_fresh_slots()
+    {
+        var r = Machine.Handle(ConfirmTurn("book:change", new[] { Chosen() }));
+        Assert.Equal(ConversationState.AwaitingSlot, r.State);
+        Assert.Null(r.Booking);
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Equal(3, buttons.Buttons.Count);
+        Assert.Equal(3, r.OfferedSlots!.Count);
+    }
+
+    [Fact]
+    public void T15_cancel_acknowledges_and_shows_the_services()
+    {
+        var r = Machine.Handle(ConfirmTurn("book:cancel", new[] { Chosen() }));
+        Assert.Equal(ConversationState.AwaitingService, r.State);
+        Assert.Null(r.Booking);
+        Assert.Equal(2, r.Plan.Messages.Count);
+        Assert.Equal(BotMessages.Get("cancel_ack", "ar"), Assert.IsType<TextMessage>(r.Plan.Messages[0]).Body);
+        Assert.IsType<ListMessage>(r.Plan.Messages[1]);
+    }
 }

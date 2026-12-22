@@ -196,6 +196,14 @@ public sealed class InboundProcessor
             conversation.SlotRound = result.SlotRound;
         }
 
+        // T13: the machine decided to book; we persist the appointment + reminder and
+        // learn the booking_number, which the confirmation message still needs.
+        string? bookingNumber = null;
+        if (result.Booking is { } request)
+        {
+            bookingNumber = await CreateBookingAsync(conversation, patient, clinic, request, now, ct);
+        }
+
         foreach (var evt in result.Events)
         {
             _db.ConversationEvents.Add(new ConversationEvent
@@ -205,8 +213,9 @@ public sealed class InboundProcessor
             });
         }
 
-        foreach (var outbound in result.Plan.Messages)
+        foreach (var planned in result.Plan.Messages)
         {
+            var outbound = bookingNumber is null ? planned : WithBookingNumber(planned, bookingNumber);
             var (type, body) = Render(outbound);
             var stored = new Message
             {
@@ -238,9 +247,57 @@ public sealed class InboundProcessor
         }
         catch (DbUpdateException ex)
         {
-            _logger.LogInformation(ex, "Duplicate inbound ignored on unique constraint");
+            // A re-delivered inbound (wa_message_id) or a slot booked at the same instant
+            // (ux_appointments_clinic_start_booked) — the unique index does its job; we
+            // drop this turn rather than double-store or double-book.
+            _logger.LogInformation(ex, "Save hit a unique constraint; turn dropped (duplicate inbound or slot race)");
         }
     }
+
+    /// <summary>
+    /// Persists the appointment and its reminder (DATA_MODEL 2.7/2.8). The
+    /// (clinic_id, starts_at) unique index on booked rows is the real guard against a
+    /// double booking (CONSTITUTION art. 5; the machine also pre-checks). Returns the
+    /// assigned booking_number for the confirmation message.
+    /// </summary>
+    private async Task<string> CreateBookingAsync(
+        Conversation conversation, Patient patient, Clinic clinic, BookingRequest request, DateTime now, CancellationToken ct)
+    {
+        // Seed carries SL-1001/SL-1002, so the first real booking is SL-1003. The
+        // unique index makes a rare collision fail the save rather than double book.
+        var count = await _db.Appointments.CountAsync(a => a.ClinicId == clinic.Id, ct);
+        var bookingNumber = $"SL-{1001 + count}";
+
+        var appointment = new Appointment
+        {
+            Id = UuidV7.NewGuid(), ClinicId = clinic.Id, PatientId = patient.Id,
+            ConversationId = conversation.Id, ServiceId = request.ServiceId, BookingNumber = bookingNumber,
+            StartsAt = request.StartUtc, EndsAt = request.EndUtc, Status = AppointmentStatus.Booked,
+            PriceAmount = request.PriceAmount, Currency = request.Currency,
+            CalendarSync = CalendarSync.Pending, CreatedAt = now, UpdatedAt = now,
+        };
+        _db.Appointments.Add(appointment);
+
+        _db.ReminderOutbox.Add(new ReminderOutbox
+        {
+            Id = UuidV7.NewGuid(), AppointmentId = appointment.Id,
+            DueAt = request.StartUtc.AddMinutes(-clinic.ReminderOffsetMinutes), CreatedAt = now,
+        });
+
+        _db.ConversationEvents.Add(new ConversationEvent
+        {
+            Id = UuidV7.NewGuid(), ConversationId = conversation.Id, Type = ConversationEventType.Booking,
+            Detail = JsonSerializer.Serialize(new { bookingNumber }), CreatedAt = now,
+        });
+
+        return bookingNumber;
+    }
+
+    private static OutboundMessage WithBookingNumber(OutboundMessage message, string bookingNumber) => message switch
+    {
+        TextMessage t => t with { Body = t.Body.Replace("{booking_number}", bookingNumber) },
+        _ => message,
+    };
 
     private static (MessageType Type, string Body) Render(OutboundMessage message) => message switch
     {

@@ -105,4 +105,84 @@ public class InboundProcessorTests
 
         await tx.RollbackAsync();
     }
+
+    private static InboundMessage ButtonReply(string replyId, string id) => new()
+    {
+        PhoneNumberId = PhoneId, UserId = "EG.PROC.TEST", WaId = null,
+        Username = "Proc_Tester", ProfileName = "Proc Tester", WaMessageId = id,
+        Type = MessageType.Interactive, Text = null, ReplyId = replyId,
+        RawPayload = "{\"type\":\"interactive\"}", Timestamp = DateTimeOffset.UtcNow,
+    };
+
+    [Fact]
+    public async Task Confirm_writes_the_appointment_the_reminder_and_a_numbered_confirmation()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return; // local DB not configured — skip
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+
+        var clinic = new Clinic
+        {
+            Id = Guid.NewGuid(), Slug = Slug, NameAr = "ع", NameEn = "C", Timezone = "Asia/Dubai",
+            Currency = "AED", PhoneDisplay = "+000", AddressAr = "دبي", AddressEn = "Dubai",
+            SlotMinutes = 30, BookingHorizonDays = 7, MinLeadMinutes = 120, ReminderOffsetMinutes = 2,
+            IsDemo = true, CreatedAt = DateTime.UtcNow,
+        };
+        db.Clinics.Add(clinic);
+
+        var service = new Service
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, Code = "cleaning", NameAr = "تنظيف", NameEn = "Cleaning",
+            DescriptionAr = "x", DescriptionEn = "x", DurationMinutes = 30, PriceAmount = 250m,
+            IsActive = true, SortOrder = 1, CreatedAt = DateTime.UtcNow,
+        };
+        db.Services.Add(service);
+
+        var patient = new Patient
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, UserId = "EG.PROC.TEST", Username = "Proc_Tester",
+            PreferredLanguage = "ar", FirstSeenAt = DateTime.UtcNow, LastSeenAt = DateTime.UtcNow,
+        };
+        db.Patients.Add(patient);
+
+        var startUtc = DateTime.SpecifyKind(DateTime.UtcNow.Date.AddDays(2).AddHours(8), DateTimeKind.Utc);
+        var chosen = new[] { new OfferedSlot(startUtc, "السبت ١٠:٠٠", "Sat 10:00", "السبت ١٠:٠٠", "Sat 10:00") };
+        var conversation = new Conversation
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, PatientId = patient.Id,
+            State = ConversationState.AwaitingConfirm, Language = "ar", Status = ConversationStatus.Bot,
+            PendingServiceId = service.Id, OfferedSlots = JsonSerializer.Serialize(chosen),
+            CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        db.Conversations.Add(conversation);
+        await db.SaveChangesAsync();
+
+        await Processor(db).ProcessAsync(ButtonReply("book:confirm", "wamid.CONFIRM"));
+
+        var appointment = await db.Appointments.SingleAsync(a => a.ClinicId == clinic.Id);
+        Assert.StartsWith("SL-", appointment.BookingNumber);
+        Assert.Equal(AppointmentStatus.Booked, appointment.Status);
+        Assert.Equal(startUtc, appointment.StartsAt);
+        Assert.Equal(startUtc.AddMinutes(30), appointment.EndsAt);
+        Assert.Equal(250m, appointment.PriceAmount);
+        Assert.Equal("AED", appointment.Currency);
+
+        var reminder = await db.ReminderOutbox.SingleAsync(r => r.AppointmentId == appointment.Id);
+        Assert.Equal(startUtc.AddMinutes(-2), reminder.DueAt); // reminder_offset_minutes = 2
+
+        var updated = await db.Conversations.FirstAsync(c => c.Id == conversation.Id);
+        Assert.Equal(ConversationState.Booked, updated.State);
+
+        var confirmation = await db.Messages.FirstAsync(
+            m => m.ConversationId == conversation.Id && m.Direction == MessageDirection.Out);
+        Assert.Contains(appointment.BookingNumber, confirmation.Body!);
+        Assert.DoesNotContain("{booking_number}", confirmation.Body!); // placeholder was filled
+
+        Assert.Equal(1, await db.ConversationEvents.CountAsync(
+            e => e.ConversationId == conversation.Id && e.Type == ConversationEventType.Booking));
+
+        await tx.RollbackAsync();
+    }
 }

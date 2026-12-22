@@ -75,6 +75,7 @@ public sealed class ConversationStateMachine
             ConversationState.AwaitingService => HandleAwaitingService(turn, lang),
             ConversationState.AwaitingBookIntent => HandleAwaitingBookIntent(turn, lang),
             ConversationState.AwaitingSlot => HandleAwaitingSlot(turn, lang),
+            ConversationState.AwaitingConfirm => HandleAwaitingConfirm(turn, lang),
             _ => Welcome(turn, lang), // later-session states: keep the conversation safe
         };
     }
@@ -215,6 +216,82 @@ public sealed class ConversationStateMachine
         };
     }
 
+    private TransitionResult HandleAwaitingConfirm(ConversationTurn turn, string lang)
+    {
+        switch (turn.ReplyId)
+        {
+            case "book:confirm": // T13
+                return Confirm(turn, lang);
+            case "book:change": // T14 -> three fresh slots
+                return OfferSlots(turn, lang);
+            case "book:cancel": // T15
+                return Cancel(turn, lang);
+            default:
+                // Re-show the summary while we still remember the chosen slot.
+                return turn.OfferedSlots is { Count: > 0 }
+                    ? BookingSummary(turn, lang, turn.OfferedSlots[0])
+                    : Welcome(turn, lang);
+        }
+    }
+
+    private TransitionResult Confirm(ConversationTurn turn, string lang)
+    {
+        var service = FindPending(turn);
+        var chosen = turn.OfferedSlots is { Count: > 0 } ? turn.OfferedSlots[0] : null;
+        if (service is null || chosen is null)
+        {
+            return Welcome(turn, lang); // lost the thread -> restart safely
+        }
+
+        // E8/T12: the slot was taken since it was offered (stale tap, or booked meanwhile).
+        if (IsTaken(chosen.StartUtc, service.DurationMinutes, turn.BookedSlots))
+        {
+            return SlotTaken(turn, lang);
+        }
+
+        // Everything but {booking_number} is filled; the caller fills that once the DB assigns it.
+        var body = BotMessages.Get("booking_confirmed_body", lang)
+            .Replace("{name}", Name(service, lang))
+            .Replace("{slot_label}", lang == "en" ? chosen.LabelEn : chosen.LabelAr)
+            .Replace("{duration}", Num(service.DurationMinutes, lang))
+            .Replace("{address}", lang == "en" ? turn.Clinic.AddressEn : turn.Clinic.AddressAr);
+
+        return new TransitionResult
+        {
+            State = ConversationState.Booked, Status = ConversationStatus.Bot, UnknownStreak = 0,
+            PendingServiceId = turn.PendingServiceId, Language = lang,
+            Booking = new BookingRequest(
+                service.Id, chosen.StartUtc, chosen.StartUtc.AddMinutes(service.DurationMinutes),
+                service.PriceAmount, turn.Clinic.Currency),
+            Plan = OutboundPlan.Of(new TextMessage(body)),
+            Events = new TransitionEvent[]
+            {
+                new(ConversationEventType.StateTransition, turn.CurrentState.ToString(), ConversationState.Booked.ToString()),
+            },
+        };
+    }
+
+    private TransitionResult Cancel(ConversationTurn turn, string lang)
+        => Transition(turn, lang, ConversationState.AwaitingService, 0, null,
+            OutboundPlan.Of(new TextMessage(BotMessages.Get("cancel_ack", lang)), ServicesList(turn, lang)), "cancelled");
+
+    private TransitionResult SlotTaken(ConversationTurn turn, string lang)
+    {
+        var service = FindPending(turn);
+        if (service is null || turn.WorkingHours is null)
+        {
+            return Welcome(turn, lang);
+        }
+
+        var slots = _slotService.NextSlots(
+            service.DurationMinutes, turn.WorkingHours, turn.BookedSlots ?? Array.Empty<BookedSlot>(),
+            turn.Clinic, turn.NowUtc, count: 3);
+
+        return slots.Count == 0
+            ? HandoffNoAvailability(turn, lang)
+            : SlotsOffer(turn, lang, slots, 0, headerKey: "slot_taken");
+    }
+
     private TransitionResult OfferSlots(ConversationTurn turn, string lang)
     {
         var service = FindPending(turn);
@@ -235,9 +312,10 @@ public sealed class ConversationStateMachine
         return SlotsOffer(turn, lang, slots);
     }
 
-    private static TransitionResult SlotsOffer(ConversationTurn turn, string lang, IReadOnlyList<SlotOption> slots, int round = 0)
+    private static TransitionResult SlotsOffer(
+        ConversationTurn turn, string lang, IReadOnlyList<SlotOption> slots, int round = 0, string headerKey = "slots_offer_body")
     {
-        var header = BotMessages.Get("slots_offer_body", lang).Split('\n')[0];
+        var header = BotMessages.Get(headerKey, lang).Split('\n')[0];
         var body = new StringBuilder(header);
         var buttons = new List<ReplyButton>();
         var offered = new List<OfferedSlot>();
@@ -312,7 +390,9 @@ public sealed class ConversationStateMachine
         return new TransitionResult
         {
             State = ConversationState.AwaitingConfirm, Status = ConversationStatus.Bot, UnknownStreak = 0,
-            PendingServiceId = turn.PendingServiceId, Language = lang,
+            PendingServiceId = turn.PendingServiceId,
+            OfferedSlots = new[] { slot }, // remember the chosen slot for the confirm step
+            Language = lang,
             Plan = OutboundPlan.Of(new ButtonMessage(null, body, null, buttons)),
             Events = new TransitionEvent[]
             {
@@ -451,6 +531,18 @@ public sealed class ConversationStateMachine
 
     private static Service? FindPending(ConversationTurn turn)
         => turn.PendingServiceId is { } id ? turn.Services.FirstOrDefault(s => s.Id == id) : null;
+
+    /// <summary>True when a booked appointment overlaps [start, start+duration).</summary>
+    private static bool IsTaken(DateTime startUtc, int durationMinutes, IReadOnlyList<BookedSlot>? booked)
+    {
+        if (booked is null)
+        {
+            return false;
+        }
+
+        var endUtc = startUtc.AddMinutes(durationMinutes);
+        return booked.Any(b => startUtc < b.EndUtc && b.StartUtc < endUtc);
+    }
 
     private static ListMessage ServicesList(ConversationTurn turn, string lang)
     {

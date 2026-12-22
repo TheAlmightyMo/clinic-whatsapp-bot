@@ -3,6 +3,19 @@ using ClinicBot.Domain.Messaging;
 
 namespace ClinicBot.Domain.Conversation;
 
+/// <summary>
+/// A booking the state machine decided on but cannot persist (it is pure). Non-null
+/// on a <see cref="TransitionResult"/> means "write this appointment": the caller
+/// assigns the booking_number, inserts the appointment + reminder, and fills the
+/// {booking_number} placeholder the plan still carries.
+/// </summary>
+public sealed record BookingRequest(
+    Guid ServiceId,
+    DateTime StartUtc,
+    DateTime EndUtc,
+    decimal PriceAmount,
+    string Currency);
+
 /// <summary>An event the state machine wants written to conversation_events.</summary>
 public sealed record TransitionEvent(
     ConversationEventType Type,
@@ -26,6 +39,9 @@ public sealed record TransitionResult
     /// <summary>Non-null means "replace conversations.offered_slots with this" (and SlotRound).</summary>
     public IReadOnlyList<OfferedSlot>? OfferedSlots { get; init; }
     public int SlotRound { get; init; }
+
+    /// <summary>Non-null means the caller must create this appointment (T13).</summary>
+    public BookingRequest? Booking { get; init; }
     public required string Language { get; init; }
     public required OutboundPlan Plan { get; init; }
     public required IReadOnlyList<TransitionEvent> Events { get; init; }
