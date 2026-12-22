@@ -42,11 +42,23 @@ builder.Services.Configure<BotOptions>(builder.Configuration.GetSection(BotOptio
 builder.Services.AddSingleton<IInboundQueue, InboundQueue>();
 builder.Services.AddSingleton<KeyedAsyncLock>();
 
-// Conversation brain (CONVERSATION_SPEC.md). The sender is a stub until Session 3.
+// Conversation brain (CONVERSATION_SPEC.md).
 builder.Services.AddSingleton<IIntentInterpreter, RuleBasedIntentInterpreter>();
 builder.Services.AddSingleton<SlotService>();
 builder.Services.AddSingleton<ConversationStateMachine>();
-builder.Services.AddSingleton<IWhatsAppSender, LoggingWhatsAppSender>();
+
+// Outbound (ARCHITECTURE.md section 10): the real Cloud-API sender once an access
+// token is configured (user-secrets / env); the logging stub otherwise, so the app
+// still runs end to end in dev without credentials.
+var whatsAppToken = builder.Configuration[$"{WhatsAppOptions.SectionName}:AccessToken"];
+if (!string.IsNullOrWhiteSpace(whatsAppToken))
+{
+    builder.Services.AddHttpClient<IWhatsAppSender, HttpWhatsAppSender>(c => c.Timeout = TimeSpan.FromSeconds(30));
+}
+else
+{
+    builder.Services.AddSingleton<IWhatsAppSender, LoggingWhatsAppSender>();
+}
 
 builder.Services.AddScoped<InboundProcessor>();
 builder.Services.AddHostedService<InboundWorker>();
