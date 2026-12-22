@@ -102,6 +102,8 @@ public static class BotMessages
         ["more_slots_handoff"] = new(
             "تحب حد من الفريق يساعدك في اختيار الوقت؟",
             "Would you like someone from the team to help you pick a time?"),
+        ["btn_yes"] = new("أيوه", "Yes"),
+        ["btn_no"] = new("لا", "No"),
         ["medical_redirect"] = new(
             "سؤالك طبي، والفريق هو اللي يقدر يساعدك فيه. حوّلت رسالتك لهم.",
             "That's a medical question — the clinic team can help. I've passed it to them."),

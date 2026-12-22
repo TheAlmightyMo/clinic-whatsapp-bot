@@ -168,7 +168,8 @@ public sealed class InboundProcessor
             BookedSlots: booked,
             NowUtc: DateTimeOffset.UtcNow,
             SlotRound: conversation.SlotRound,
-            OfferedSlots: ParseOfferedSlots(conversation.OfferedSlots));
+            OfferedSlots: ParseOfferedSlots(conversation.OfferedSlots),
+            Text: message.Text);
 
         var result = _stateMachine.Handle(turn);
 

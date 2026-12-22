@@ -23,15 +23,19 @@ public sealed record ConversationTurn(
     IReadOnlyList<BookedSlot>? BookedSlots = null,
     DateTimeOffset NowUtc = default,
     int SlotRound = 0,
-    IReadOnlyList<OfferedSlot>? OfferedSlots = null);
+    IReadOnlyList<OfferedSlot>? OfferedSlots = null,
+    string? Text = null);
 
 /// <summary>
 /// The only place conversations.state changes (CONSTITUTION art. 6). Pure and
 /// side-effect free. Session 5 covered T1–T5, T20, handoff and media; Session 6
 /// adds the booking path T6/T7 (book:now -> three real slots -> AwaitingSlot) and
-/// T9 (slot:n -> booking summary -> AwaitingConfirm). No booking is written yet
-/// (that is Session 7). "More times" (T10/T11) is deferred: three slot buttons
-/// are shown (per DEMO_SCRIPT 0:30), which uses all three WhatsApp button slots.
+/// T9 (slot:n -> booking summary -> AwaitingConfirm). Three slot buttons are shown
+/// (per DEMO_SCRIPT 0:30), using all three WhatsApp button slots; "more times"
+/// (T10/T11) has no button and is triggered by typing ("مواعيد تانية" / "another
+/// time"), paging to the next three slots up to three rounds then offering team
+/// help. No booking is written here — that is the caller's job once a result
+/// carries a <see cref="BookingRequest"/> (Session 7).
 /// </summary>
 public sealed class ConversationStateMachine
 {
@@ -140,20 +144,75 @@ public sealed class ConversationStateMachine
 
     private TransitionResult HandleAwaitingSlot(ConversationTurn turn, string lang)
     {
+        switch (turn.ReplyId)
+        {
+            case "help:yes": // T11 follow-up: patient wants the team
+                return Handoff(turn, lang, HandoffReason.PatientRequest, "handoff_notice");
+            case "help:no": // T11 follow-up: no thanks, start over
+                return Welcome(turn, lang);
+            case "slot:more": // kept for compatibility; the live trigger is typed text
+                return MoreTimes(turn, lang);
+        }
+
         if (turn.ReplyId is { } reply && reply.StartsWith("slot:", StringComparison.Ordinal)
             && int.TryParse(reply["slot:".Length..], out var n)
             && turn.OfferedSlots is { } offered && n >= 1 && n <= offered.Count)
         {
-            return BookingSummary(turn, lang, offered[n - 1]); // T9
+            return BookingSummary(turn, lang, offered[n - 1]); // T9 (E9: index must be within the stored offer)
         }
 
-        // Unrecognised tap (incl. slot:more, deferred): re-show the stored slots.
+        // "More times" has no button (only three fit, all slots) — typing pages on. T10/T11.
+        if (IsMoreTimesText(turn.Text))
+        {
+            return MoreTimes(turn, lang);
+        }
+
+        // Any other tap or text: re-show the stored slots rather than dead-end.
         if (turn.OfferedSlots is { Count: > 0 })
         {
             return ReofferStored(turn, lang, turn.OfferedSlots);
         }
 
         return Welcome(turn, lang);
+    }
+
+    private TransitionResult MoreTimes(ConversationTurn turn, string lang)
+    {
+        var newRound = turn.SlotRound + 1;
+        if (newRound > 3) // E17: tried three pages and still nothing — offer the team (T11)
+        {
+            return MoreSlotsHandoffOffer(turn, lang);
+        }
+
+        var service = FindPending(turn);
+        if (service is null || turn.WorkingHours is null)
+        {
+            return Welcome(turn, lang);
+        }
+
+        var slots = _slotService.NextSlots(
+            service.DurationMinutes, turn.WorkingHours, turn.BookedSlots ?? Array.Empty<BookedSlot>(),
+            turn.Clinic, turn.NowUtc, count: 3, skip: newRound * 3);
+
+        return slots.Count == 0 ? HandoffNoAvailability(turn, lang) : SlotsOffer(turn, lang, slots, newRound);
+    }
+
+    private static TransitionResult MoreSlotsHandoffOffer(ConversationTurn turn, string lang)
+    {
+        var buttons = new[]
+        {
+            new ReplyButton("help:yes", BotMessages.Get("btn_yes", lang)),
+            new ReplyButton("help:no", BotMessages.Get("btn_no", lang)),
+        };
+
+        return new TransitionResult
+        {
+            State = ConversationState.AwaitingSlot, Status = ConversationStatus.Bot, UnknownStreak = 0,
+            PendingServiceId = turn.PendingServiceId, OfferedSlots = turn.OfferedSlots, SlotRound = 3,
+            Language = lang,
+            Plan = OutboundPlan.Of(new ButtonMessage(null, BotMessages.Get("more_slots_handoff", lang), null, buttons)),
+            Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: "more_slots_handoff") },
+        };
     }
 
     private TransitionResult OfferSlots(ConversationTurn turn, string lang)
@@ -176,7 +235,7 @@ public sealed class ConversationStateMachine
         return SlotsOffer(turn, lang, slots);
     }
 
-    private static TransitionResult SlotsOffer(ConversationTurn turn, string lang, IReadOnlyList<SlotOption> slots)
+    private static TransitionResult SlotsOffer(ConversationTurn turn, string lang, IReadOnlyList<SlotOption> slots, int round = 0)
     {
         var header = BotMessages.Get("slots_offer_body", lang).Split('\n')[0];
         var body = new StringBuilder(header);
@@ -197,7 +256,7 @@ public sealed class ConversationStateMachine
             UnknownStreak = 0,
             PendingServiceId = turn.PendingServiceId,
             OfferedSlots = offered,
-            SlotRound = 0,
+            SlotRound = round,
             Language = lang,
             Plan = OutboundPlan.Of(new ButtonMessage(null, body.ToString(), null, buttons)),
             Events = new TransitionEvent[]
@@ -437,6 +496,24 @@ public sealed class ConversationStateMachine
     }
 
     private static string Name(Service service, string lang) => lang == "en" ? service.NameEn : service.NameAr;
+
+    private static readonly string[] MoreTimesEn =
+        { "another time", "other time", "more time", "more times", "another slot", "other slot", "more slot", "later time" };
+
+    private static readonly string[] MoreTimesAr =
+        { "مواعيد تاني", "اوقات تاني", "أوقات تاني", "وقت تاني", "مواعيد أخر", "مواعيد اخر", "تواقيت تاني" };
+
+    /// <summary>True when the patient typed a "show me other times" phrase (ar/en). Buttons can't carry it (only three fit).</summary>
+    private static bool IsMoreTimesText(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        var lower = text.ToLowerInvariant();
+        return Array.Exists(MoreTimesEn, lower.Contains) || Array.Exists(MoreTimesAr, text.Contains);
+    }
 
     private static bool IsUnsupportedMedia(MessageType type) => type is
         MessageType.Image or MessageType.Audio or MessageType.Video or

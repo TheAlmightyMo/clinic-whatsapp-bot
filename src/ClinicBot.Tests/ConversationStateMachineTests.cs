@@ -192,6 +192,52 @@ public class ConversationStateMachineTests
         Assert.Contains("الاثنين", buttons.Body);     // the chosen slot label
     }
 
+    private static ConversationTurn SlotTurn(string? replyId, string? text, int round, IReadOnlyList<OfferedSlot>? offered)
+        => new(ConversationState.AwaitingSlot, "ar", 0, text is null ? MessageType.Interactive : MessageType.Text,
+            new IntentResult(Intent.Unknown, 0.0), "ar", Services, Clinic,
+            ReplyId: replyId, PendingServiceId: CleaningId, WorkingHours: Hours(),
+            BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            SlotRound: round, OfferedSlots: offered, Text: text);
+
+    [Fact]
+    public void T10_typing_more_times_pages_to_the_next_three_slots()
+    {
+        var first = Machine.Handle(BookTurn(ConversationState.AwaitingBookIntent, "book:now")); // round 0
+        var r = Machine.Handle(SlotTurn(null, "مواعيد تانية", first.SlotRound, first.OfferedSlots));
+        Assert.Equal(ConversationState.AwaitingSlot, r.State);
+        Assert.Equal(1, r.SlotRound);
+        Assert.Equal(3, r.OfferedSlots!.Count);
+        Assert.NotEqual(first.OfferedSlots![0].StartUtc, r.OfferedSlots[0].StartUtc); // genuinely later slots
+    }
+
+    [Fact]
+    public void T10_english_more_times_also_pages()
+    {
+        var first = Machine.Handle(BookTurn(ConversationState.AwaitingBookIntent, "book:now"));
+        var r = Machine.Handle(SlotTurn(null, "another time", 0, first.OfferedSlots));
+        Assert.Equal(1, r.SlotRound);
+        Assert.Equal(3, r.OfferedSlots!.Count);
+    }
+
+    [Fact]
+    public void T11_more_times_after_three_rounds_offers_team_help()
+    {
+        var r = Machine.Handle(SlotTurn(null, "another time", 3, null));
+        Assert.Equal(ConversationState.AwaitingSlot, r.State);
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Equal("help:yes", buttons.Buttons[0].Id);
+        Assert.Equal(BotMessages.Get("more_slots_handoff", "ar"), buttons.Body);
+    }
+
+    [Fact]
+    public void Help_yes_hands_off_to_the_team()
+    {
+        var r = Machine.Handle(SlotTurn("help:yes", null, 3, null));
+        Assert.Equal(ConversationState.Handoff, r.State);
+        Assert.Equal(HandoffReason.PatientRequest, r.HandoffReason);
+    }
+
     [Fact]
     public void Book_now_with_no_availability_hands_off()
     {
