@@ -435,7 +435,7 @@ public class ConversationStateMachineTests
         Assert.Equal(ConversationState.AwaitingSlot, r.State);
         var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
         Assert.Equal("slot:1", buttons.Buttons[0].Id);
-        Assert.Contains(BotMessages.Get("time_unavailable", "ar"), buttons.Body);
+        Assert.StartsWith("الوقت اللي طلبته مش متاح", buttons.Body);
         Assert.Equal(CleaningId, r.PendingServiceId);
     }
 
@@ -599,8 +599,168 @@ public class ConversationStateMachineTests
         var r = Machine.Handle(turn);
         Assert.Equal(ConversationState.AwaitingSlot, r.State);
         var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
-        Assert.StartsWith("الوقت ده مش متاح", buttons.Body);        // says it's unavailable
-        Assert.Contains(Chosen().LabelAr, buttons.Body);           // names the nearest
+        Assert.StartsWith("الوقت اللي طلبته مش متاح", buttons.Body); // says it's unavailable
+        Assert.Contains(Chosen().LabelAr, buttons.Body);            // names the nearest
+    }
+
+    // --- guardrails (instinct: five from the recording) ---
+
+    [Fact]
+    public void Service_in_the_draft_is_not_flipped_by_a_bare_time() // #1 the dangerous one
+    {
+        // Draft service is cleaning (250 / 30 min). The patient sends only a time and
+        // the extractor wrongly proposes another service. A field already set may only
+        // change when the message explicitly names a different one — so the service and
+        // the price must be untouched. A wrong service = wrong price and wrong treatment.
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingSlot, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.BookService, 0.9, "whitening",
+                RequestedDate: new DateOnly(2026, 12, 21), RequestedTime: new TimeOnly(14, 0)),
+            "ar", Services, Clinic,
+            PendingServiceId: CleaningId, WorkingHours: Hours(), BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            OfferedSlots: new[] { Chosen() }, Text: "٢:٠٠"); // a bare time: names no service
+
+        var r = Machine.Handle(turn);
+
+        Assert.Equal(CleaningId, r.PendingServiceId);
+        var body = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages)).Body;
+        Assert.Contains("تنظيف الأسنان", body);
+        Assert.DoesNotContain("تبييض", body);
+        Assert.Contains("٢٥٠", body);   // price unchanged
+        Assert.DoesNotContain("٩٠٠", body);
+    }
+
+    [Fact]
+    public void An_unavailable_requested_time_is_never_silently_confirmed() // #2
+    {
+        // 5 PM is taken. The patient must be told it is unavailable and offered the real
+        // nearest ones — never handed a confirmation for a time they did not accept.
+        var fivePmUtc = new DateTime(2026, 12, 21, 13, 0, 0, DateTimeKind.Utc); // 17:00 Dubai
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingSlot, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.BookService, 0.9, "cleaning",
+                RequestedDate: new DateOnly(2026, 12, 21), RequestedTime: new TimeOnly(17, 0)),
+            "ar", Services, Clinic,
+            PendingServiceId: CleaningId, WorkingHours: Hours(),
+            BookedSlots: new[] { new BookedSlot(fivePmUtc, fivePmUtc.AddMinutes(30)) },
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            Text: "عايز الساعة ٥");
+
+        var r = Machine.Handle(turn);
+
+        Assert.Equal(ConversationState.AwaitingSlot, r.State); // offering, NOT confirming
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.StartsWith("الوقت اللي طلبته مش متاح", buttons.Body);
+        Assert.Equal("slot:1", buttons.Buttons[0].Id);
+        Assert.Null(r.Booking);
+    }
+
+    [Fact]
+    public void Restating_the_service_during_confirmation_keeps_the_accepted_time() // #3 + merge rule
+    {
+        // A message naming no time must not reset a time the patient already accepted,
+        // and the summary must not be sent again.
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingConfirm, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.BookService, 0.9, "cleaning"), "ar", Services, Clinic,
+            PendingServiceId: CleaningId, WorkingHours: Hours(), BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            OfferedSlots: new[] { Chosen() }, Text: "عايز تنظيف");
+
+        var r = Machine.Handle(turn);
+
+        Assert.Equal(ConversationState.AwaitingConfirm, r.State);
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Equal(BotMessages.Get("confirm_still_pending", "ar"), buttons.Body); // not the summary
+        Assert.Equal(Chosen().StartUtc, Assert.Single(r.OfferedSlots!).StartUtc);   // time kept
+    }
+
+    [Fact]
+    public void Change_the_time_offers_slots_for_the_same_service() // #4
+    {
+        var turn = new ConversationTurn(
+            ConversationState.Booked, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.Unknown, 0.0), "ar", Services, Clinic,
+            PendingServiceId: CleaningId, WorkingHours: Hours(), BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            Text: "ممكن تغير ميعاد؟");
+
+        var r = Machine.Handle(turn);
+
+        Assert.Equal(ConversationState.AwaitingSlot, r.State);   // alternate slots, not a restart
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Equal("slot:1", buttons.Buttons[0].Id);
+        Assert.Equal(CleaningId, r.PendingServiceId);            // same service
+    }
+
+    [Fact]
+    public void A_day_and_time_message_is_a_time_request_not_gibberish() // #5
+    {
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingConfirm, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.Unknown, 0.0), "ar", Services, Clinic,
+            PendingServiceId: CleaningId, WorkingHours: Hours(), BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            OfferedSlots: new[] { Chosen() }, Text: "مفيش الخميس ٥");
+
+        var r = Machine.Handle(turn);
+
+        var buttons = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.NotEqual(BotMessages.Get("not_understood_confirm", "ar"), buttons.Body);
+        Assert.StartsWith("الوقت اللي طلبته مش متاح", buttons.Body);
+    }
+
+    [Theory]
+    [InlineData("ايوة")]
+    [InlineData("أيوة")]
+    [InlineData("ايوه")]
+    [InlineData("أيوه")]
+    [InlineData("تمام")]
+    [InlineData("ماشي")]
+    [InlineData("اوك")]
+    [InlineData("أوك")]
+    [InlineData("أكيد")]
+    [InlineData("نعم")]
+    [InlineData("yes")]
+    public void Affirmative_spellings_confirm_the_booking(string text)
+    {
+        var turn = new ConversationTurn(
+            ConversationState.AwaitingConfirm, "ar", 0, MessageType.Text,
+            new IntentResult(Intent.Unknown, 0.0), "ar", Services, Clinic,
+            PendingServiceId: CleaningId, WorkingHours: Hours(), BookedSlots: Array.Empty<BookedSlot>(),
+            NowUtc: new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero),
+            OfferedSlots: new[] { Chosen() }, Text: text);
+
+        var r = Machine.Handle(turn);
+
+        Assert.Equal(ConversationState.Booked, r.State);
+        Assert.NotNull(r.Booking);
+    }
+
+    [Fact]
+    public void Every_service_row_carries_its_own_service_id()
+    {
+        var list = Assert.IsType<ListMessage>(Assert.Single(Run(ConversationState.New, Intent.Greeting).Plan.Messages));
+        Assert.NotEmpty(list.Sections[0].Rows);
+        foreach (var row in list.Sections[0].Rows)
+        {
+            Assert.StartsWith("svc:", row.Id);
+            var service = Services.Single(s => s.Code == row.Id["svc:".Length..]);
+            Assert.Equal(service.NameAr, row.Title); // the id and the title are the same service
+        }
+    }
+
+    [Fact]
+    public void Tapping_a_service_row_opens_that_exact_service()
+    {
+        var r = Machine.Handle(new ConversationTurn(
+            ConversationState.AwaitingService, "ar", 0, MessageType.Interactive,
+            new IntentResult(Intent.ServiceInquiry, 1.0, "whitening"), "ar", Services, Clinic,
+            ReplyId: "svc:whitening", Text: "تبييض الأسنان"));
+
+        Assert.Equal(WhiteningId, r.PendingServiceId);
+        Assert.Contains("٩٠٠", Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages)).Body);
     }
 
     [Fact]

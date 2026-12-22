@@ -274,10 +274,26 @@ public sealed class InboundProcessor
             });
         }
 
+        // One turn sends one message, and never the same message twice in a row
+        // (instinct #3). The state machine is the first guard; this is the hard one —
+        // an exact repeat of the previous outbound is dropped rather than re-sent.
+        var lastOutboundBody = await _db.Messages
+            .Where(m => m.ConversationId == conversation.Id && m.Direction == MessageDirection.Out)
+            .OrderByDescending(m => m.CreatedAt)
+            .Select(m => m.Body)
+            .FirstOrDefaultAsync(ct);
+
         foreach (var planned in result.Plan.Messages)
         {
             var outbound = bookingNumber is null ? planned : WithBookingNumber(planned, bookingNumber);
             var (type, body) = Render(outbound);
+            if (!string.IsNullOrEmpty(body) && body == lastOutboundBody)
+            {
+                _logger.LogInformation("Suppressed a duplicate outbound message (same as the previous one)");
+                continue;
+            }
+
+            lastOutboundBody = body;
             var stored = new Message
             {
                 Id = UuidV7.NewGuid(), ConversationId = conversation.Id, Direction = MessageDirection.Out,

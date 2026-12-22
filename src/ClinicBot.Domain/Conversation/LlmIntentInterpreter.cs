@@ -124,7 +124,9 @@ public sealed class LlmIntentInterpreter : IIntentInterpreter
         sb.Append("  name: a name the patient states for themselves, or null\n");
         sb.Append("  phone: a phone number the patient states, digits only, or null\n");
         sb.Append("  confidence: 0.0-1.0, how sure you are of the intent\n\n");
-        sb.Append("Rules: never guess a service that is not in the list. Never output a time the patient did not ask for. ");
+        sb.Append("Rules: return ONLY the fields this message actually mentions and set every other field to null. ");
+        sb.Append("If the message gives just a time, service MUST be null — do not infer or carry over a service. ");
+        sb.Append("Never guess a service that is not in the list. Never output a time the patient did not ask for. ");
         sb.Append("A refusal ('no', 'forget it') is intent cancel, never book. Output JSON only.");
         return sb.ToString();
     }

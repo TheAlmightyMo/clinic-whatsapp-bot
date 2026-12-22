@@ -91,6 +91,11 @@ public sealed class SlotService
         return found.Skip(skip).Take(count).ToList();
     }
 
+    /// <summary>The clinic-local wall clock for a UTC instant — used to walk the days of
+    /// the booking horizon when the patient names a time without a date.</summary>
+    public DateTime LocalNow(Clinic clinic, DateTimeOffset nowUtc)
+        => TimeZoneInfo.ConvertTime(nowUtc, ResolveTimeZone(clinic.Timezone)).DateTime;
+
     /// <summary>
     /// Validates a specific requested clinic-local start time against real
     /// availability (the LLM proposes a time; this is the authority that confirms or

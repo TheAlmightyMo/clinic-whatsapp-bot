@@ -201,6 +201,63 @@ public class InboundProcessorTests
     }
 
     [Fact]
+    public async Task The_same_reply_is_never_sent_twice_in_a_row()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return; // local DB not configured — skip
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+
+        var clinic = new Clinic
+        {
+            Id = Guid.NewGuid(), Slug = Slug, NameAr = "ع", NameEn = "C", Timezone = "Asia/Dubai",
+            Currency = "AED", PhoneDisplay = "+000", AddressAr = "دبي", AddressEn = "Dubai",
+            SlotMinutes = 30, BookingHorizonDays = 7, MinLeadMinutes = 120, ReminderOffsetMinutes = 2,
+            IsDemo = true, CreatedAt = DateTime.UtcNow,
+        };
+        db.Clinics.Add(clinic);
+
+        var service = new Service
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, Code = "cleaning", NameAr = "تنظيف", NameEn = "Cleaning",
+            DescriptionAr = "x", DescriptionEn = "x", DurationMinutes = 30, PriceAmount = 250m,
+            IsActive = true, SortOrder = 1, CreatedAt = DateTime.UtcNow,
+        };
+        db.Services.Add(service);
+
+        var patient = new Patient
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, UserId = "EG.PROC.TEST", WaId = "201234567890",
+            Username = "Proc_Tester", PreferredLanguage = "ar", FirstSeenAt = DateTime.UtcNow, LastSeenAt = DateTime.UtcNow,
+        };
+        db.Patients.Add(patient);
+
+        var startUtc = DateTime.SpecifyKind(DateTime.UtcNow.Date.AddDays(2).AddHours(8), DateTimeKind.Utc);
+        var chosen = new[] { new OfferedSlot(startUtc, "السبت ١٠:٠٠", "Sat 10:00", "السبت ١٠:٠٠", "Sat 10:00") };
+        var conversation = new Conversation
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, PatientId = patient.Id,
+            State = ConversationState.AwaitingConfirm, Language = "ar", Status = ConversationStatus.Bot,
+            PendingServiceId = service.Id, OfferedSlots = JsonSerializer.Serialize(chosen),
+            CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        db.Conversations.Add(conversation);
+        await db.SaveChangesAsync();
+
+        // Two different unrecognized messages both plan the same "options" reply.
+        await Processor(db).ProcessAsync(TextMsg("ممم", "wamid.DUP1"));
+        await Processor(db).ProcessAsync(TextMsg("ااا", "wamid.DUP2"));
+
+        var outbound = await db.Messages
+            .Where(m => m.ConversationId == conversation.Id && m.Direction == MessageDirection.Out)
+            .Select(m => m.Body).ToListAsync();
+        Assert.Single(outbound); // the identical second reply was suppressed
+
+        await tx.RollbackAsync();
+    }
+
+    [Fact]
     public async Task No_phone_on_file_asks_for_the_number_then_books_when_it_is_sent()
     {
         var conn = GetConnectionString();

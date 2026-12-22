@@ -111,10 +111,11 @@ public static class BotMessages
         // --- conversational layer (LLM extractor) ---
         // Named opener, prepended to a booking step when we have a real patient name.
         ["name_prefix"] = new("يا {name}، ", "{name}, "),
-        // The requested free-text time was not available — state it, then offer real ones.
+        // The requested time is not available: say so and NAME the nearest real one,
+        // never quietly substitute it ({slot} is filled with the nearest offer).
         ["time_unavailable"] = new(
-            "الوقت اللي طلبته مش متاح. دي أقرب المواعيد المتاحة:",
-            "The time you asked for isn't available. Here are the nearest open slots:"),
+            "الوقت اللي طلبته مش متاح. أقرب موعد متاح: {slot}. أو اختر من دول:",
+            "The time you asked for isn't available. The nearest is {slot}. Or pick one of these:"),
         // Confidence gate: name what we understood and ask, instead of a menu.
         ["clarify_service"] = new(
             "فهمت إنك مهتم بـ {name}، صح؟",
@@ -129,10 +130,11 @@ public static class BotMessages
         ["not_understood_confirm"] = new(
             "معلش، مش واضح. تحب تأكد الحجز، تغيّر الوقت، ولا تلغي؟",
             "Sorry, I didn't catch that. Confirm the booking, change the time, or cancel?"),
-        // The patient asked for a time that was never offered: say so, name the nearest.
-        ["time_not_offered"] = new(
-            "الوقت ده مش متاح. أقرب موعد متاح: {slot}. اختر من المواعيد دي:",
-            "That time isn't available. The nearest is {slot}. Pick from these:"),
+        // The draft did not change (e.g. the service was restated): ask for the action
+        // without re-sending the summary the patient already has.
+        ["confirm_still_pending"] = new(
+            "لسه مستنيين تأكيدك. تحب تأكد الحجز، تغيّر الوقت، ولا تلغي؟",
+            "Still waiting on your confirmation. Confirm, change the time, or cancel?"),
         // Slot step, unrecognized input: guide without re-sending the identical list.
         ["pick_a_slot"] = new(
             "معلش، مش فاهم. اختر موعد من دول، أو اكتب «مواعيد تانية»:",

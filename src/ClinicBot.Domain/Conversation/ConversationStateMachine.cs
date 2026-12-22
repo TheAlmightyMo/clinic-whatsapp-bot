@@ -99,9 +99,17 @@ public sealed class ConversationStateMachine
                 return Info(turn, lang, new TextMessage(BotMessages.Get("thanks_ack", lang)), "thanks");
         }
 
+        // "Can we change the time?" -> fresh slots for the SAME service, never a restart
+        // into the services menu (instinct #4). Paging ("other times") keeps its own path.
+        if (IsChangeTimeRequest(turn.Text) && !IsMoreTimesText(turn.Text)
+            && FindPending(turn) is { } rescheduling && turn.WorkingHours is not null)
+        {
+            return OfferSlotsFor(turn, lang, rescheduling);
+        }
+
         // Free-text booking from any state: "I want <service> [on <date>] [at <time>]".
         // The LLM proposed the service and time; here the state machine is the authority
-        // that validates the time against real availability (instinct #2/#3).
+        // that validates the time against real availability (instinct #1/#2).
         if (turn.Intent.Intent == Intent.BookService && turn.Intent.ServiceCode is not null)
         {
             return BookRequested(turn, lang);
@@ -129,7 +137,9 @@ public sealed class ConversationStateMachine
             case Intent.ServiceInquiry:
             case Intent.BookService when intent.ServiceCode is not null:
             {
-                var service = turn.Services.FirstOrDefault(s => s.Code == intent.ServiceCode);
+                // Merge rule again: a service already in the draft is only replaced when
+                // this message explicitly names a different one (instinct #1).
+                var service = MergedService(turn);
                 return service is not null ? ServiceDetails(turn, lang, service) : AskWhichService(turn, lang);
             }
 
@@ -201,16 +211,54 @@ public sealed class ConversationStateMachine
 
         if (turn.OfferedSlots is { Count: > 0 } current)
         {
-            // A request for a time we never offered -> say it is not available and name
-            // the nearest real one, instead of silently re-sending the list (instinct #2d).
+            // A typed slot number ("٢" / "2") is a pick, not a time request.
+            if (TypedSlotIndex(turn.Text, current.Count) is { } picked)
+            {
+                return BookingSummary(turn, lang, current[picked - 1], FindPending(turn));
+            }
+
+            // A message naming a day and/or a time is a time request: resolve it against
+            // real availability (instinct #5); BookRequested confirms an exact free slot
+            // or says the requested time is not available and offers the nearest.
+            if (HasTimeHint(turn.Text) && FindPending(turn) is not null)
+            {
+                return BookRequested(turn, lang);
+            }
+
             // Anything else -> guide, without repeating the identical offer.
-            return HasTimeHint(turn.Text)
-                ? ReofferWith(turn, lang, current,
-                    BotMessages.Get("time_not_offered", lang).Replace("{slot}", lang == "en" ? current[0].LabelEn : current[0].LabelAr))
-                : ReofferWith(turn, lang, current, BotMessages.Get("pick_a_slot", lang));
+            return ReofferWith(turn, lang, current, BotMessages.Get("pick_a_slot", lang));
         }
 
         return Welcome(turn, lang);
+    }
+
+    /// <summary>A message that is just a number within the offered range (latin or
+    /// Arabic-Indic digits), i.e. the patient typed the slot number instead of tapping.</summary>
+    private static int? TypedSlotIndex(string? text, int count)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        var digits = new StringBuilder();
+        foreach (var c in text.Trim())
+        {
+            if (c is >= '0' and <= '9')
+            {
+                digits.Append(c);
+            }
+            else if (c is >= '\u0660' and <= '\u0669')
+            {
+                digits.Append((char)('0' + (c - '\u0660')));
+            }
+            else if (!char.IsWhiteSpace(c) && c is not ')' and not '.' and not '-')
+            {
+                return null; // other characters -> not a bare slot number
+            }
+        }
+
+        return int.TryParse(digits.ToString(), out var n) && n >= 1 && n <= count ? n : null;
     }
 
     private TransitionResult MoreTimes(ConversationTurn turn, string lang)
@@ -269,13 +317,20 @@ public sealed class ConversationStateMachine
                     return Confirm(turn, lang);
                 }
 
+                // A message naming a day and/or a time is a request to move the time, not
+                // gibberish (instinct #5): re-resolve it against real availability.
+                if (HasTimeHint(turn.Text) && FindPending(turn) is not null && turn.WorkingHours is not null)
+                {
+                    return BookRequested(turn, lang);
+                }
+
                 if (turn.OfferedSlots is not { Count: > 0 })
                 {
                     return Welcome(turn, lang); // lost the chosen slot -> restart safely
                 }
 
                 // Unrecognized: one short line + the options, never a repeat of the
-                // confirmation that was already sent (instinct #2a).
+                // confirmation that was already sent (instinct #2a / #3).
                 return ConfirmOptions(turn, lang);
         }
     }
@@ -374,33 +429,108 @@ public sealed class ConversationStateMachine
         return SlotsOffer(turn, lang, slots);
     }
 
-    // Free-text booking: the patient named a service (and maybe a day/time). The LLM
-    // only proposed; here the state machine validates a requested time against real
-    // availability and either confirms it or offers the nearest slots (instinct #2/#3).
+    /// <summary>
+    /// The booking draft's service, merged with what this message proposes. THE MERGE
+    /// RULE (instinct): the extractor contributes only what the message actually
+    /// mentions, and a field already set changes only when the message explicitly names
+    /// a different value. So a service already chosen can never be swapped by a model
+    /// inference or by a bare time — a wrong service means a wrong price and a wrong
+    /// treatment, so this is made impossible rather than unlikely.
+    /// </summary>
+    private static Service? MergedService(ConversationTurn turn)
+    {
+        var pending = FindPending(turn);
+        var keywords = turn.Services.Select(s => new ServiceKeyword(s.Code, s.NameAr, s.NameEn)).ToList();
+        var named = RuleBasedIntentInterpreter.MentionedServiceCode(turn.Text, keywords);
+
+        if (pending is null)
+        {
+            // Nothing chosen yet: an explicit name wins, else the proposal stands.
+            var code = named ?? turn.Intent.ServiceCode;
+            return turn.Services.FirstOrDefault(s => s.Code == code);
+        }
+
+        // Already chosen: only an explicit, different name may replace it.
+        return named is not null && named != pending.Code
+            ? turn.Services.FirstOrDefault(s => s.Code == named) ?? pending
+            : pending;
+    }
+
+    // Free-text booking: the patient named a service and/or a day/time. The LLM only
+    // proposed; the state machine validates against real availability and never confirms
+    // a time the patient did not accept (instinct #1/#2/#5).
     private TransitionResult BookRequested(ConversationTurn turn, string lang)
     {
-        var service = turn.Services.FirstOrDefault(s => s.Code == turn.Intent.ServiceCode);
+        var service = MergedService(turn);
         if (service is null || turn.WorkingHours is null)
         {
-            return Welcome(turn, lang); // nothing to book against -> services (no re-greet)
+            return AskWhichService(turn, lang);
         }
 
         var booked = turn.BookedSlots ?? Array.Empty<BookedSlot>();
+        var serviceChanged = turn.PendingServiceId is { } pendingId && pendingId != service.Id;
+        var mentionsTime = turn.Intent.RequestedTime is not null
+            || turn.Intent.RequestedDate is not null
+            || HasTimeHint(turn.Text);
 
-        if (turn.Intent.RequestedDate is { } date && turn.Intent.RequestedTime is { } time)
+        // The time already accepted in the draft (the slot a summary is waiting on).
+        var accepted = turn.CurrentState == ConversationState.AwaitingConfirm && turn.OfferedSlots is { Count: > 0 }
+            ? turn.OfferedSlots[0]
+            : null;
+
+        // Merge rule for the time: a message naming no time must not reset a time the
+        // patient already accepted. Only changing the service invalidates it.
+        if (!mentionsTime && accepted is not null && !serviceChanged)
         {
-            var requestedLocal = date.ToDateTime(time);
-            var exact = _slotService.FindAvailableSlotAt(
-                requestedLocal, service.DurationMinutes, turn.WorkingHours, booked, turn.Clinic, turn.NowUtc);
-            if (exact is not null)
-            {
-                return BookingSummary(turn, lang, ToOffered(exact), service); // exact time is free
-            }
-
-            return OfferSlotsFor(turn, lang, service, "time_unavailable"); // state it, offer the nearest
+            return ConfirmOptions(turn, lang, "confirm_still_pending");
         }
 
-        return OfferSlotsFor(turn, lang, service); // service known, no specific time
+        if (mentionsTime)
+        {
+            var exact = ResolveRequestedSlot(turn, service, booked);
+            if (exact is not null)
+            {
+                return BookingSummary(turn, lang, ToOffered(exact), service);
+            }
+
+            // Never confirm a time the patient did not accept (instinct #2): say the
+            // requested time is not available, then offer the real nearest ones.
+            return OfferSlotsFor(turn, lang, service, "time_unavailable");
+        }
+
+        return OfferSlotsFor(turn, lang, service); // service known, no time named
+    }
+
+    /// <summary>
+    /// The real, free slot matching the requested time, or null when we cannot honour
+    /// it. A time without a date is tried on each day of the horizon, nearest first.
+    /// </summary>
+    private SlotOption? ResolveRequestedSlot(ConversationTurn turn, Service service, IReadOnlyList<BookedSlot> booked)
+    {
+        if (turn.Intent.RequestedTime is not { } time || turn.WorkingHours is null)
+        {
+            return null; // no concrete time -> nothing may be confirmed
+        }
+
+        if (turn.Intent.RequestedDate is { } date)
+        {
+            return _slotService.FindAvailableSlotAt(
+                date.ToDateTime(time), service.DurationMinutes, turn.WorkingHours, booked, turn.Clinic, turn.NowUtc);
+        }
+
+        var today = DateOnly.FromDateTime(_slotService.LocalNow(turn.Clinic, turn.NowUtc).Date);
+        for (var offset = 0; offset <= turn.Clinic.BookingHorizonDays; offset++)
+        {
+            var hit = _slotService.FindAvailableSlotAt(
+                today.AddDays(offset).ToDateTime(time), service.DurationMinutes,
+                turn.WorkingHours, booked, turn.Clinic, turn.NowUtc);
+            if (hit is not null)
+            {
+                return hit;
+            }
+        }
+
+        return null;
     }
 
     private TransitionResult OfferSlotsFor(ConversationTurn turn, string lang, Service service, string? headerKey = null)
@@ -421,8 +551,11 @@ public sealed class ConversationStateMachine
         ConversationTurn turn, string lang, IReadOnlyList<SlotOption> slots, int round = 0,
         string headerKey = "slots_offer_body", Guid? pendingServiceId = null)
     {
-        var header = (round == 0 ? NamePrefix(turn, lang) : string.Empty) + BotMessages.Get(headerKey, lang).Split('\n')[0];
-        var body = new StringBuilder(header);
+        // {slot} in the header names the nearest real offer (e.g. "the time you asked for
+        // isn't available, the nearest is X"), so a substitution is never silent.
+        var headerText = BotMessages.Get(headerKey, lang).Split('\n')[0]
+            .Replace("{slot}", lang == "en" ? slots[0].LabelEn : slots[0].LabelAr);
+        var body = new StringBuilder((round == 0 ? NamePrefix(turn, lang) : string.Empty) + headerText);
         var buttons = new List<ReplyButton>();
         var offered = new List<OfferedSlot>();
         for (var i = 0; i < slots.Count; i++)
@@ -482,8 +615,8 @@ public sealed class ConversationStateMachine
         Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: detail) },
     };
 
-    // Confirm step, unrecognized input: name the options without repeating the summary.
-    private static TransitionResult ConfirmOptions(ConversationTurn turn, string lang)
+    // Confirm step: name the options in one short line, never repeating the summary.
+    private static TransitionResult ConfirmOptions(ConversationTurn turn, string lang, string bodyKey = "not_understood_confirm")
     {
         var buttons = new[]
         {
@@ -496,8 +629,8 @@ public sealed class ConversationStateMachine
         {
             State = ConversationState.AwaitingConfirm, Status = ConversationStatus.Bot, UnknownStreak = 0,
             PendingServiceId = turn.PendingServiceId, OfferedSlots = turn.OfferedSlots, Language = lang,
-            Plan = OutboundPlan.Of(new ButtonMessage(null, BotMessages.Get("not_understood_confirm", lang), null, buttons)),
-            Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: "not_understood") },
+            Plan = OutboundPlan.Of(new ButtonMessage(null, BotMessages.Get(bodyKey, lang), null, buttons)),
+            Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: bodyKey) },
         };
     }
 
@@ -505,7 +638,8 @@ public sealed class ConversationStateMachine
         { "ok", "okay", "yes", "yeah", "yep", "sure", "fine", "go ahead", "sounds good", "perfect", "great", "confirm", "book it", "that works", "works for me" };
 
     private static readonly string[] AffirmativeAr =
-        { "تمام", "خليها", "ماشي", "اوك", "أوك", "اوكي", "أوكي", "حلو", "موافق", "ماشى", "يلا", "يالا", "أيوه", "ايوه", "اه ماشي", "كده تمام", "زينة" };
+        { "تمام", "خليها", "ماشي", "ماشى", "اوك", "أوك", "اوكي", "أوكي", "أكيد", "اكيد", "نعم",
+          "ايوة", "أيوة", "ايوه", "أيوه", "حلو", "موافق", "يلا", "يالا", "كده تمام", "زينة" };
 
     // A clear acceptance of what was just offered (never a cancel word; those win first).
     private static bool IsAffirmative(string? text)
@@ -517,6 +651,26 @@ public sealed class ConversationStateMachine
 
         var lower = text.ToLowerInvariant().Trim();
         return Array.Exists(AffirmativeEn, lower.Contains) || Array.Exists(AffirmativeAr, text.Contains);
+    }
+
+    private static readonly string[] ChangeTimeEn =
+        { "change the time", "change my appointment", "change my booking", "reschedule", "move my appointment", "different time", "another day" };
+
+    private static readonly string[] ChangeTimeAr =
+        { "غير الميعاد", "غير الموعد", "تغير الميعاد", "تغيير الميعاد", "تغير الموعد", "تغيير الموعد",
+          "نغير الميعاد", "نغير الموعد", "نغير ميعاد", "اغير الميعاد", "اغير الموعد", "أغير الميعاد",
+          "ميعاد تاني", "موعد تاني", "معاد تاني", "تغير ميعاد", "تغيير ميعاد" };
+
+    /// <summary>"Can we change the time?" — a reschedule of the SAME service (instinct #4).</summary>
+    private static bool IsChangeTimeRequest(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        var lower = text.ToLowerInvariant();
+        return Array.Exists(ChangeTimeEn, lower.Contains) || Array.Exists(ChangeTimeAr, text.Contains);
     }
 
     private static readonly string[] TimeWordsEn =

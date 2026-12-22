@@ -155,6 +155,46 @@ public sealed class RuleBasedIntentInterpreter : IIntentInterpreter
         return (hasKeyword, null);
     }
 
+    /// <summary>
+    /// The code of a service whose name actually appears in the text, as a whole word
+    /// and with no fuzzy matching. This is the strict "explicitly named" test the state
+    /// machine applies before it will replace a service already in the booking draft:
+    /// a model inference must never be able to swap the service (and so the price and
+    /// the treatment) behind the patient's back.
+    /// </summary>
+    public static string? MentionedServiceCode(string? text, IReadOnlyList<ServiceKeyword> services)
+    {
+        var norm = Normalize(text);
+        if (norm.Length == 0)
+        {
+            return null;
+        }
+
+        var words = new HashSet<string>(norm.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+
+        // Only a word belonging to exactly ONE service identifies it. A word shared by
+        // several names — "الأسنان" in both "تنظيف الأسنان" and "تبييض الأسنان" — names
+        // none of them, and must never be read as an explicit choice.
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var service in services)
+        {
+            foreach (var word in NameWords(service).Distinct(StringComparer.Ordinal))
+            {
+                counts[word] = counts.TryGetValue(word, out var seen) ? seen + 1 : 1;
+            }
+        }
+
+        foreach (var service in services)
+        {
+            if (NameWords(service).Any(w => counts[w] == 1 && words.Contains(w)))
+            {
+                return service.Code;
+            }
+        }
+
+        return null;
+    }
+
     private static (string? Code, double Confidence) MatchService(string normText, IReadOnlyList<ServiceKeyword> services)
     {
         var words = normText.Split(' ', StringSplitOptions.RemoveEmptyEntries);
