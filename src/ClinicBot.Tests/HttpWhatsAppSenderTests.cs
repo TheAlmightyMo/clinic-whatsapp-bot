@@ -60,10 +60,11 @@ public class HttpWhatsAppSenderTests
     }
 
     [Fact]
-    public async Task Falls_back_to_user_id_when_no_wa_id()
+    public async Task Uses_recipient_for_a_business_scoped_user_id_when_no_wa_id()
     {
         var handler = new StubHandler(HttpStatusCode.OK, "{\"messages\":[{\"id\":\"x\"}]}");
-        await Sender(handler).SendAsync("USERID.123", null, new TextMessage("hi"));
-        Assert.Contains("\"to\":\"USERID.123\"", handler.CapturedBody);
+        await Sender(handler).SendAsync("EG.1161603973157445", null, new TextMessage("hi"));
+        Assert.Contains("\"recipient\":\"EG.1161603973157445\"", handler.CapturedBody);
+        Assert.DoesNotContain("\"to\":", handler.CapturedBody); // no phone -> no `to`
     }
 }

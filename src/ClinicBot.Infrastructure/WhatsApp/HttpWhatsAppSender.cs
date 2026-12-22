@@ -30,11 +30,13 @@ public sealed class HttpWhatsAppSender : IWhatsAppSender
     public async Task<SendResult> SendAsync(
         string recipientUserId, string? recipientWaId, OutboundMessage message, CancellationToken ct = default)
     {
-        // Meta addresses a recipient by phone/wa_id when it sent one; otherwise by the user_id.
-        var to = string.IsNullOrEmpty(recipientWaId) ? recipientUserId : recipientWaId;
+        // A sender with a phone is addressed by wa_id (`to`); one with only a
+        // business-scoped user_id (new privacy identity) by `recipient` (BSUID).
+        var hasPhone = !string.IsNullOrEmpty(recipientWaId);
+        var recipient = hasPhone ? recipientWaId! : recipientUserId;
         var version = string.IsNullOrWhiteSpace(_options.ApiVersion) ? "v21.0" : _options.ApiVersion;
         var url = $"https://graph.facebook.com/{version}/{_options.PhoneNumberId}/messages";
-        var body = WhatsAppPayload.Build(to, message);
+        var body = WhatsAppPayload.Build(recipient, isBusinessScopedUserId: !hasPhone, message);
 
         using var request = new HttpRequestMessage(HttpMethod.Post, url)
         {
@@ -50,17 +52,17 @@ public sealed class HttpWhatsAppSender : IWhatsAppSender
             if (response.IsSuccessStatusCode)
             {
                 var id = ExtractMessageId(json);
-                _logger.LogInformation("Sent {Type} to {To} ({Id})", message.GetType().Name, Mask(to), id);
+                _logger.LogInformation("Sent {Type} to {To} ({Id})", message.GetType().Name, Mask(recipient), id);
                 return new SendResult(true, id, null);
             }
 
             var code = ExtractErrorCode(json);
-            _logger.LogWarning("WhatsApp send failed ({Status}) to {To}: error {Code}", (int)response.StatusCode, Mask(to), code);
+            _logger.LogWarning("WhatsApp send failed ({Status}) to {To}: error {Code}", (int)response.StatusCode, Mask(recipient), code);
             return new SendResult(false, null, code);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
-            _logger.LogWarning(ex, "WhatsApp send threw to {To}", Mask(to));
+            _logger.LogWarning(ex, "WhatsApp send threw to {To}", Mask(recipient));
             return new SendResult(false, null, "network_error");
         }
     }

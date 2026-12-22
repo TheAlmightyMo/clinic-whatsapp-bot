@@ -13,14 +13,24 @@ public static class WhatsAppPayload
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    public static string Build(string to, OutboundMessage message)
+    /// <summary>
+    /// <paramref name="recipient"/> is a phone/wa_id, unless
+    /// <paramref name="isBusinessScopedUserId"/>: Meta's new privacy identity gives a
+    /// sender only a business-scoped user_id (BSUID, e.g. "EG.1161603973157445") and
+    /// no phone, and a reply must then set `recipient` to the full BSUID and omit `to`.
+    /// </summary>
+    public static string Build(string recipient, bool isBusinessScopedUserId, OutboundMessage message)
     {
-        var payload = new Dictionary<string, object?>
+        var payload = new Dictionary<string, object?> { ["messaging_product"] = "whatsapp" };
+        if (isBusinessScopedUserId)
         {
-            ["messaging_product"] = "whatsapp",
-            ["recipient_type"] = "individual",
-            ["to"] = to,
-        };
+            payload["recipient"] = recipient;
+        }
+        else
+        {
+            payload["recipient_type"] = "individual";
+            payload["to"] = recipient;
+        }
 
         switch (message)
         {

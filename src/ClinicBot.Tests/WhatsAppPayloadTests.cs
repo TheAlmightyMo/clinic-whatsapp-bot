@@ -8,7 +8,17 @@ namespace ClinicBot.Tests;
 public class WhatsAppPayloadTests
 {
     private static JsonElement Build(string to, OutboundMessage m)
-        => JsonDocument.Parse(WhatsAppPayload.Build(to, m)).RootElement;
+        => JsonDocument.Parse(WhatsAppPayload.Build(to, false, m)).RootElement;
+
+    [Fact]
+    public void Business_scoped_user_id_uses_recipient_and_omits_to()
+    {
+        var p = JsonDocument.Parse(WhatsAppPayload.Build("EG.1161603973157445", true, new TextMessage("hi"))).RootElement;
+        Assert.Equal("EG.1161603973157445", p.GetProperty("recipient").GetString());
+        Assert.False(p.TryGetProperty("to", out _));
+        Assert.False(p.TryGetProperty("recipient_type", out _)); // only meaningful with `to`
+        Assert.Equal("text", p.GetProperty("type").GetString());
+    }
 
     [Fact]
     public void Text_message_has_the_cloud_api_shape()
