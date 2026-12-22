@@ -155,4 +155,99 @@ public class CalendarDispatcherTests
 
         await tx.RollbackAsync();
     }
+
+    // --- the retry sweep: a stale calendar event is a double-booked slot ---
+
+    [Fact]
+    public async Task A_failed_create_is_retried_and_repaired()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var now = DateTime.UtcNow;
+        var (apptId, _) = await SeedBookingAsync(db, now);
+
+        // first sweep fails
+        await Dispatcher(db, new FakeCalendar(CalendarSyncResult.Failed("boom"))).DispatchPendingAsync(now);
+        var appointment = await db.Appointments.FirstAsync(a => a.Id == apptId);
+        Assert.Equal(CalendarSync.Failed, appointment.CalendarSync);
+
+        // the retry sweep puts it right
+        var repaired = await Dispatcher(db, new FakeCalendar(CalendarSyncResult.Synced("evt-1"))).RetryFailedAsync(now);
+        await db.Entry(appointment).ReloadAsync();
+
+        Assert.Equal(1, repaired);
+        Assert.Equal(CalendarSync.Synced, appointment.CalendarSync);
+        Assert.Equal("evt-1", appointment.GoogleEventId);
+        Assert.Null(appointment.CalendarError);
+
+        await tx.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task A_failed_delete_on_a_cancelled_booking_is_retried()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var now = DateTime.UtcNow;
+        var (apptId, _) = await SeedBookingAsync(db, now);
+
+        // a cancelled booking whose event deletion failed earlier
+        var appointment = await db.Appointments.FirstAsync(a => a.Id == apptId);
+        appointment.Status = AppointmentStatus.Cancelled;
+        appointment.GoogleEventId = "evt-stale";
+        appointment.CalendarSync = CalendarSync.Failed;
+        appointment.CalendarError = "calendar unreachable";
+        await db.SaveChangesAsync();
+
+        var calendar = new FakeCalendar(CalendarSyncResult.Synced("evt-stale"));
+        var repaired = await Dispatcher(db, calendar).RetryFailedAsync(now);
+        await db.Entry(appointment).ReloadAsync();
+
+        Assert.Equal(1, repaired);
+        Assert.Equal("evt-stale", Assert.Single(calendar.Deleted)); // the stale event is gone
+        Assert.Null(appointment.GoogleEventId);
+        Assert.Equal(CalendarSync.Synced, appointment.CalendarSync);
+        Assert.Equal(AppointmentStatus.Cancelled, appointment.Status); // still cancelled
+
+        await tx.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task Retrying_gives_up_after_three_attempts_and_stops()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var now = DateTime.UtcNow;
+        var (apptId, _) = await SeedBookingAsync(db, now);
+
+        var appointment = await db.Appointments.FirstAsync(a => a.Id == apptId);
+        appointment.Status = AppointmentStatus.Cancelled;
+        appointment.GoogleEventId = "evt-stale";
+        appointment.CalendarSync = CalendarSync.Failed;
+        appointment.CalendarError = "calendar unreachable";
+        await db.SaveChangesAsync();
+
+        var calendar = new FakeCalendar(CalendarSyncResult.Failed("still unreachable"));
+        for (var i = 0; i < 5; i++) // sweep more times than the bound
+        {
+            await Dispatcher(db, calendar).RetryFailedAsync(now);
+        }
+
+        await db.Entry(appointment).ReloadAsync();
+        Assert.Equal(CalendarSync.Failed, appointment.CalendarSync);
+        Assert.StartsWith("gave up after 3", appointment.CalendarError);
+        Assert.Equal(3, calendar.Deleted.Count); // bounded: it stopped trying
+        Assert.Equal(AppointmentStatus.Cancelled, appointment.Status);
+
+        await tx.RollbackAsync();
+    }
 }

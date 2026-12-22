@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using ClinicBot.Domain.Booking;
 using ClinicBot.Domain.Calendar;
 using ClinicBot.Domain.Common;
@@ -55,6 +56,109 @@ public sealed class CalendarDispatcher
 
         return synced;
     }
+
+    /// <summary>
+    /// Re-attempts bookings left in <c>failed</c>: a create that never reached Google,
+    /// and — just as important — a DELETE that never reached it, because a stale event
+    /// keeps a cancelled slot blocked and gets it double-booked. Bounded: after
+    /// <see cref="MaxAttempts"/> tries it gives up loudly and stops retrying.
+    ///
+    /// The attempt count lives in the existing calendar_error text ("attempt 2/3: ...")
+    /// rather than in a new column, because DATA_MODEL fixes the appointment columns.
+    /// Returns how many were put right.
+    /// </summary>
+    public async Task<int> RetryFailedAsync(DateTime nowUtc, CancellationToken ct = default)
+    {
+        var failed = await _db.Appointments
+            .Where(a => a.CalendarSync == CalendarSync.Failed)
+            .OrderBy(a => a.UpdatedAt)
+            .Take(20)
+            .ToListAsync(ct);
+
+        var repaired = 0;
+        foreach (var appointment in failed)
+        {
+            if (HasGivenUp(appointment.CalendarError))
+            {
+                continue; // already abandoned; a human clears this one
+            }
+
+            var attempts = AttemptsSoFar(appointment.CalendarError) + 1;
+            var outcome = await RetryOneAsync(appointment, nowUtc, ct);
+
+            if (outcome.Success)
+            {
+                appointment.CalendarSync = CalendarSync.Synced;
+                appointment.CalendarError = null;
+                appointment.UpdatedAt = nowUtc;
+                LogCalendarEvent(appointment.ConversationId, new { status = "synced", retry = attempts }, nowUtc);
+                repaired++;
+            }
+            else if (attempts >= MaxAttempts)
+            {
+                appointment.CalendarError = $"{GaveUpPrefix}{MaxAttempts}: {outcome.Error}";
+                appointment.UpdatedAt = nowUtc;
+                LogCalendarEvent(appointment.ConversationId, new { status = "gave_up", attempts, googleReason = outcome.Error }, nowUtc);
+                _logger.LogWarning(
+                    "Giving up on the calendar for {Booking} after {Attempts} attempts; the event may be stale and needs clearing by hand: {Error}",
+                    appointment.BookingNumber, attempts, outcome.Error);
+            }
+            else
+            {
+                appointment.CalendarError = $"attempt {attempts}/{MaxAttempts}: {outcome.Error}";
+                appointment.UpdatedAt = nowUtc;
+            }
+
+            await _db.SaveChangesAsync(ct);
+        }
+
+        return repaired;
+    }
+
+    private async Task<CalendarSyncResult> RetryOneAsync(Appointment appointment, DateTime nowUtc, CancellationToken ct)
+    {
+        // A cancelled booking that still carries an event id: the DELETE is what failed.
+        if (appointment.Status == AppointmentStatus.Cancelled)
+        {
+            if (string.IsNullOrEmpty(appointment.GoogleEventId))
+            {
+                return CalendarSyncResult.Synced(string.Empty); // nothing left to remove
+            }
+
+            var removal = await _calendar.DeleteEventAsync(appointment.GoogleEventId, ct);
+            if (removal.Success)
+            {
+                appointment.GoogleEventId = null;
+            }
+
+            return removal;
+        }
+
+        if (!string.IsNullOrEmpty(appointment.GoogleEventId))
+        {
+            return CalendarSyncResult.Synced(appointment.GoogleEventId); // already there
+        }
+
+        return await SyncOneAsync(appointment, nowUtc, ct)
+            ? CalendarSyncResult.Synced(appointment.GoogleEventId ?? string.Empty)
+            : CalendarSyncResult.Failed(StripAttempt(appointment.CalendarError) ?? "calendar sync failed");
+    }
+
+    private const int MaxAttempts = 3;
+    private const string GaveUpPrefix = "gave up after ";
+    private static readonly Regex AttemptPrefix = new(@"^attempt (\d+)/\d+: ", RegexOptions.Compiled);
+
+    private static bool HasGivenUp(string? error)
+        => error is not null && error.StartsWith(GaveUpPrefix, StringComparison.Ordinal);
+
+    private static int AttemptsSoFar(string? error)
+    {
+        var match = error is null ? Match.Empty : AttemptPrefix.Match(error);
+        return match.Success && int.TryParse(match.Groups[1].Value, out var n) ? n : 0;
+    }
+
+    private static string? StripAttempt(string? error)
+        => error is null ? null : AttemptPrefix.Replace(error, string.Empty);
 
     private async Task<bool> SyncOneAsync(Appointment appointment, DateTime nowUtc, CancellationToken ct)
     {

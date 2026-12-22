@@ -34,6 +34,14 @@ public sealed class CalendarWorker : BackgroundService
                 {
                     _logger.LogInformation("Synced {Count} booking(s) to Google Calendar", synced);
                 }
+
+                // Re-attempt what failed earlier — a create that never landed, or a
+                // delete that left a stale event blocking a cancelled slot.
+                var repaired = await dispatcher.RetryFailedAsync(DateTime.UtcNow, stoppingToken);
+                if (repaired > 0)
+                {
+                    _logger.LogInformation("Repaired {Count} failed calendar sync(s) on retry", repaired);
+                }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
