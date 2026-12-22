@@ -88,6 +88,7 @@ builder.Services.AddScoped<CalendarDispatcher>();
 builder.Services.AddHostedService<CalendarWorker>();
 
 builder.Services.AddScoped<DemoSeeder>();
+builder.Services.AddScoped<DemoDataSeeder>();
 
 // Dashboard (API_CONTRACT.md section 5): X-Demo-Key gate, CORS for the dashboard
 // origins only, and raw (un-escaped) Arabic in JSON.
@@ -109,6 +110,10 @@ using (var scope = app.Services.CreateScope())
     try
     {
         await scope.ServiceProvider.GetRequiredService<DemoSeeder>().SeedAsync();
+        if (app.Configuration.GetValue("Demo:SeedScenarios", true))
+        {
+            await scope.ServiceProvider.GetRequiredService<DemoDataSeeder>().SeedAsync();
+        }
     }
     catch (Exception ex)
     {
