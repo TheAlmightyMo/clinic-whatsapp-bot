@@ -135,6 +135,11 @@ public static class BotMessages
         ["confirm_still_pending"] = new(
             "لسه مستنيين تأكيدك. تحب تأكد الحجز، تغيّر الوقت، ولا تلغي؟",
             "Still waiting on your confirmation. Confirm, change the time, or cancel?"),
+        // Book-intent step, unrecognized input: one short line + the same two options,
+        // never a re-plan of the identical service card.
+        ["book_intent_options"] = new(
+            "معلش، مش واضح. تحب تحجز {name}، ولا تشوف خدمة تانية؟",
+            "Sorry, I didn't catch that. Book {name}, or see another service?"),
         // Slot step, unrecognized input: guide without re-sending the identical list.
         ["pick_a_slot"] = new(
             "معلش، مش فاهم. اختر موعد من دول، أو اكتب «مواعيد تانية»:",

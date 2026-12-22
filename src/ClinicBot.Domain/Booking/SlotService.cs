@@ -96,6 +96,11 @@ public sealed class SlotService
     public DateTime LocalNow(Clinic clinic, DateTimeOffset nowUtc)
         => TimeZoneInfo.ConvertTime(nowUtc, ResolveTimeZone(clinic.Timezone)).DateTime;
 
+    /// <summary>A stored UTC slot start as clinic-local time, so a requested "12:00" can
+    /// be compared against the slots that were actually offered.</summary>
+    public DateTime ToClinicLocal(DateTime startUtc, Clinic clinic)
+        => TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(startUtc, DateTimeKind.Utc), ResolveTimeZone(clinic.Timezone));
+
     /// <summary>
     /// Validates a specific requested clinic-local start time against real
     /// availability (the LLM proposes a time; this is the authority that confirms or

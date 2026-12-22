@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using ClinicBot.Domain.Enums;
@@ -36,7 +37,45 @@ public sealed class RuleBasedIntentInterpreter : IIntentInterpreter
     public Task<IntentResult> InterpretAsync(InterpretRequest request, CancellationToken ct = default)
         => Task.FromResult(Interpret(request));
 
+    /// <summary>
+    /// Rules-only interpretation, enriched with a plain clock time when the message
+    /// carries one. The rules are the fallback whenever the model fails, so they must
+    /// parse "12:00" themselves rather than leave the time unknown.
+    /// </summary>
     public static IntentResult Interpret(InterpretRequest request)
+    {
+        var result = InterpretCore(request);
+        var time = ExtractTime(request.Text);
+        return time is null ? result : result with { RequestedTime = time };
+    }
+
+    /// <summary>A plain HH:MM (latin or Arabic-Indic digits), or null. A bare number is
+    /// deliberately NOT a time — it is a slot number or part of a phone.</summary>
+    private static TimeOnly? ExtractTime(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return null;
+        }
+
+        var latin = new StringBuilder(text.Length);
+        foreach (var c in text)
+        {
+            latin.Append(c is >= '\u0660' and <= '\u0669' ? (char)('0' + (c - '\u0660')) : c);
+        }
+
+        var match = Regex.Match(latin.ToString(), @"(?<!\d)(\d{1,2})\s*[:.\u066B]\s*(\d{2})(?!\d)");
+        if (!match.Success)
+        {
+            return null;
+        }
+
+        var hour = int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
+        var minute = int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture);
+        return hour is >= 0 and <= 23 && minute is >= 0 and <= 59 ? new TimeOnly(hour, minute) : null;
+    }
+
+    private static IntentResult InterpretCore(InterpretRequest request)
     {
         if (!string.IsNullOrEmpty(request.ReplyId))
         {
@@ -74,8 +113,10 @@ public sealed class RuleBasedIntentInterpreter : IIntentInterpreter
                 continue;
             }
 
-            return intent == Intent.BookService && serviceMatch.Code is not null
-                ? new IntentResult(Intent.BookService, 0.8, serviceMatch.Code, hit)
+            // A booking or a price question that also names a service carries that
+            // service, so neither half of a two-intent message is dropped (instinct #6).
+            return intent is Intent.BookService or Intent.Prices && serviceMatch.Code is not null
+                ? new IntentResult(intent, 0.8, serviceMatch.Code, hit)
                 : new IntentResult(intent, 0.8, null, hit);
         }
 
@@ -183,11 +224,27 @@ public sealed class RuleBasedIntentInterpreter : IIntentInterpreter
             return null;
         }
 
-        var words = new HashSet<string>(norm.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        var tokens = PhraseMatch.Tokens(norm);
+        var distinctive = DistinctiveWords(services);
+        foreach (var service in services)
+        {
+            if (distinctive[service.Code].Any(w => PhraseMatch.Contains(tokens, w)))
+            {
+                return service.Code;
+            }
+        }
 
-        // Only a word belonging to exactly ONE service identifies it. A word shared by
-        // several names — "الأسنان" in both "تنظيف الأسنان" and "تبييض الأسنان" — names
-        // none of them, and must never be read as an explicit choice.
+        return null;
+    }
+
+    /// <summary>
+    /// Per service, the name words that belong to exactly ONE service. A word shared by
+    /// several names — "الأسنان" in both "تنظيف الأسنان" and "تبييض الأسنان" — identifies
+    /// none of them, so it is excluded from BOTH the exact and the fuzzy pass: a typo of
+    /// a shared word ("الأسعار" against "الأسنان") must not resolve a service either.
+    /// </summary>
+    private static Dictionary<string, List<string>> DistinctiveWords(IReadOnlyList<ServiceKeyword> services)
+    {
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var service in services)
         {
@@ -197,33 +254,29 @@ public sealed class RuleBasedIntentInterpreter : IIntentInterpreter
             }
         }
 
-        foreach (var service in services)
-        {
-            if (NameWords(service).Any(w => counts[w] == 1 && words.Contains(w)))
-            {
-                return service.Code;
-            }
-        }
-
-        return null;
+        return services.ToDictionary(
+            s => s.Code,
+            s => NameWords(s).Where(w => counts[w] == 1).Distinct(StringComparer.Ordinal).ToList(),
+            StringComparer.Ordinal);
     }
 
     private static (string? Code, double Confidence) MatchService(string normText, IReadOnlyList<ServiceKeyword> services)
     {
         var words = normText.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        var wordSet = new HashSet<string>(words);
 
-        foreach (var service in services)
+        // The exact pass uses only words distinctive to one service, so a name word two
+        // services share ("الأسنان") cannot resolve to whichever happens to be first.
+        var distinctive = MentionedServiceCode(normText, services);
+        if (distinctive is not null)
         {
-            if (NameWords(service).Any(wordSet.Contains))
-            {
-                return (service.Code, 1.0);
-            }
+            return (distinctive, 1.0);
         }
 
+        // The fuzzy pass is restricted to distinctive words for the same reason.
+        var byService = DistinctiveWords(services);
         foreach (var service in services)
         {
-            if (NameWords(service).Any(part => words.Any(w => w.Length >= 4 && Levenshtein(w, part) <= 2)))
+            if (byService[service.Code].Any(part => words.Any(w => w.Length >= 4 && Levenshtein(w, part) <= 2)))
             {
                 return (service.Code, 0.6);
             }

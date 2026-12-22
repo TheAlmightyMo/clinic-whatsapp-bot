@@ -56,6 +56,19 @@ public sealed class ConversationStateMachine
     {
         var lang = turn.DetectedLanguage;
 
+        // A human owns a handed-off conversation, so the bot says nothing at all — not
+        // even a cancel acknowledgement (instinct #7). A closed one is silent too and
+        // reopens as New, so the next message starts a fresh conversation (instinct #8).
+        if (turn.CurrentState == ConversationState.Handoff)
+        {
+            return Keep(turn, lang, OutboundPlan.Empty);
+        }
+
+        if (turn.CurrentState == ConversationState.Closed)
+        {
+            return Reopen(turn, lang);
+        }
+
         if (turn.MessageType == MessageType.Sticker)
         {
             return Keep(turn, lang, OutboundPlan.Empty); // silence (section 6)
@@ -89,8 +102,13 @@ public sealed class ConversationStateMachine
             // Clear info intents, answered from ANY state (instinct #2b: precedence is
             // cancel > clear intent > current-step input). State is kept, so asking a
             // price mid-booking does not abandon the pending slot.
+            // A price question that names a service answers BOTH halves in one message:
+            // the service card carries the price and keeps the booking intent, so
+            // "احجز تنظيف بكام" never drops either half (instinct #6).
             case Intent.Prices:
-                return Info(turn, lang, PricesList(turn, lang), "prices");
+                return NamedInIntent(turn) is { } priced
+                    ? ServiceDetails(turn, lang, priced)
+                    : Info(turn, lang, PricesList(turn, lang), "prices");
             case Intent.Hours:
                 return Info(turn, lang, new TextMessage(BotMessages.Get("hours", lang)), "hours");
             case Intent.Location:
@@ -117,14 +135,81 @@ public sealed class ConversationStateMachine
 
         return turn.CurrentState switch
         {
-            ConversationState.New => Welcome(turn, lang),
+            ConversationState.New => HandleNew(turn, lang),
             ConversationState.AwaitingService => HandleAwaitingService(turn, lang),
             ConversationState.AwaitingBookIntent => HandleAwaitingBookIntent(turn, lang),
             ConversationState.AwaitingSlot => HandleAwaitingSlot(turn, lang),
             ConversationState.AwaitingConfirm => HandleAwaitingConfirm(turn, lang),
-            _ => Welcome(turn, lang), // later-session states: keep the conversation safe
+            ConversationState.Booked or ConversationState.PostBooking => HandleAfterBooking(turn, lang),
+            _ => Welcome(turn, lang),
         };
     }
+
+    // First contact. Naming a service is a stronger signal than merely arriving, so it
+    // opens that service instead of the greeting (instinct #1).
+    private TransitionResult HandleNew(ConversationTurn turn, string lang)
+        => turn.Intent.Intent is Intent.ServiceInquiry or Intent.BookService && NamedInIntent(turn) is { } service
+            ? ServiceDetails(turn, lang, service)
+            : Welcome(turn, lang);
+
+    /// <summary>
+    /// After a booking exists (Booked / PostBooking): a named service opens it, a time is
+    /// a reschedule request that offers slots while the existing booking stands until a
+    /// new one is confirmed, and anything else gets the post-booking prompt
+    /// (instinct #5/#9). Info intents are already answered globally.
+    /// </summary>
+    private TransitionResult HandleAfterBooking(ConversationTurn turn, string lang)
+    {
+        if (NamedInIntent(turn) is { } named)
+        {
+            return ServiceDetails(turn, lang, named);
+        }
+
+        if (turn.ReplyId == "book:new")
+        {
+            return AskWhichService(turn, lang);
+        }
+
+        var pending = FindPending(turn);
+        if (pending is not null && turn.WorkingHours is not null
+            && (HasTimeHint(turn.Text) || IsChangeTimeRequest(turn.Text)))
+        {
+            return OfferSlotsFor(turn, lang, pending);
+        }
+
+        return PostBookingPrompt(turn, lang);
+    }
+
+    /// <summary>"Anything else?" with the option to book again — post_booking_body, which
+    /// the spec defines and nothing used until now (instinct #9).</summary>
+    private static TransitionResult PostBookingPrompt(ConversationTurn turn, string lang)
+    {
+        var buttons = new[]
+        {
+            new ReplyButton("book:new", BotMessages.Get("btn_book_new", lang)),
+            new ReplyButton("ask:my_appointment", BotMessages.Get("btn_my_appointment", lang)),
+        };
+
+        return new TransitionResult
+        {
+            State = ConversationState.PostBooking, Status = ConversationStatus.Bot, UnknownStreak = 0,
+            PendingServiceId = turn.PendingServiceId, OfferedSlots = turn.OfferedSlots, Language = lang,
+            Plan = OutboundPlan.Of(new ButtonMessage(null, BotMessages.Get("post_booking_body", lang), null, buttons)),
+            Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: "post_booking") },
+        };
+    }
+
+    // A closed conversation is silent and reopens as New (instinct #8).
+    private static TransitionResult Reopen(ConversationTurn turn, string lang) => new()
+    {
+        State = ConversationState.New, Status = ConversationStatus.Bot, UnknownStreak = 0,
+        Language = lang, Plan = OutboundPlan.Empty, Events = Array.Empty<TransitionEvent>(),
+    };
+
+    /// <summary>The service this message itself names (never the pending fallback), so a
+    /// generic price question is not mistaken for one about the drafted service.</summary>
+    private static Service? NamedInIntent(ConversationTurn turn)
+        => turn.Intent.ServiceCode is { } code ? turn.Services.FirstOrDefault(s => s.Code == code) : null;
 
     private TransitionResult HandleAwaitingService(ConversationTurn turn, string lang)
     {
@@ -162,19 +247,52 @@ public sealed class ConversationStateMachine
             case "book:other": // T7
                 return Welcome(turn, lang);
             default:
-                // A different service name re-opens its details; otherwise re-show the pending one.
-                if (turn.Intent is { Intent: Intent.ServiceInquiry, ServiceCode: { } code })
+                // A named service re-opens its details.
+                if (NamedInIntent(turn) is { } picked)
                 {
-                    var picked = turn.Services.FirstOrDefault(s => s.Code == code);
-                    if (picked is not null)
-                    {
-                        return ServiceDetails(turn, lang, picked);
-                    }
+                    return ServiceDetails(turn, lang, picked);
                 }
 
                 var pending = FindPending(turn);
-                return pending is not null ? ServiceDetails(turn, lang, pending) : Welcome(turn, lang);
+                if (pending is null)
+                {
+                    return Welcome(turn, lang);
+                }
+
+                // "Yes" answers the card's own question ("تحب تحجز؟") -> offer slots (#2).
+                if (IsAffirmative(turn.Text))
+                {
+                    return OfferSlotsFor(turn, lang, pending);
+                }
+
+                // A time goes straight to the summary, or to the unavailable reply (#3).
+                if (HasTimeHint(turn.Text) && turn.WorkingHours is not null)
+                {
+                    return BookRequested(turn, lang);
+                }
+
+                // Anything else: one short line + the same two options, never a re-plan of
+                // the identical service card (instinct #10).
+                return BookIntentOptions(turn, lang, pending);
         }
+    }
+
+    private static TransitionResult BookIntentOptions(ConversationTurn turn, string lang, Service service)
+    {
+        var buttons = new[]
+        {
+            new ReplyButton("book:now", BotMessages.Get("btn_book_now", lang)),
+            new ReplyButton("book:other", BotMessages.Get("btn_book_other", lang)),
+        };
+
+        return new TransitionResult
+        {
+            State = ConversationState.AwaitingBookIntent, Status = ConversationStatus.Bot, UnknownStreak = 0,
+            PendingServiceId = service.Id, Language = lang,
+            Plan = OutboundPlan.Of(new ButtonMessage(
+                null, BotMessages.Get("book_intent_options", lang).Replace("{name}", Name(service, lang)), null, buttons)),
+            Events = new TransitionEvent[] { new(ConversationEventType.Intent, Detail: "book_intent_options") },
+        };
     }
 
     private TransitionResult HandleAwaitingSlot(ConversationTurn turn, string lang)
@@ -207,6 +325,14 @@ public sealed class ConversationStateMachine
         if (IsMoreTimesText(turn.Text))
         {
             return MoreTimes(turn, lang);
+        }
+
+        // Naming a different service switches to it and offers its slots — a patient who
+        // names another service wants that service (instinct #11).
+        if (NamedInIntent(turn) is { } switched && switched.Id != turn.PendingServiceId
+            && turn.WorkingHours is not null)
+        {
+            return OfferSlotsFor(turn, lang, switched);
         }
 
         if (turn.OfferedSlots is { Count: > 0 } current)
@@ -315,6 +441,14 @@ public sealed class ConversationStateMachine
                 if (turn.Intent.ProvidedPhone is not null || IsAffirmative(turn.Text))
                 {
                     return Confirm(turn, lang);
+                }
+
+                // Naming a different service changes the booking, so the accepted time no
+                // longer applies: switch and offer that service's slots.
+                if (NamedInIntent(turn) is { } other && other.Id != turn.PendingServiceId
+                    && turn.WorkingHours is not null)
+                {
+                    return OfferSlotsFor(turn, lang, other);
                 }
 
                 // A message naming a day and/or a time is a request to move the time, not
@@ -487,6 +621,24 @@ public sealed class ConversationStateMachine
 
         if (mentionsTime)
         {
+            // If the requested time is one of the slots we actually offered, book THAT
+            // slot — saying "not available" about a time we just offered is wrong (#4).
+            if (!serviceChanged && turn.Intent.RequestedTime is { } wanted
+                && turn.OfferedSlots is { Count: > 0 } shown)
+            {
+                var hit = shown.FirstOrDefault(o =>
+                {
+                    var local = _slotService.ToClinicLocal(o.StartUtc, turn.Clinic);
+                    return TimeOnly.FromDateTime(local) == wanted
+                        && (turn.Intent.RequestedDate is not { } on || DateOnly.FromDateTime(local) == on);
+                });
+
+                if (hit is not null)
+                {
+                    return BookingSummary(turn, lang, hit, service);
+                }
+            }
+
             var exact = ResolveRequestedSlot(turn, service, booked);
             if (exact is not null)
             {

@@ -59,7 +59,9 @@ public class StateInputMatrixTests
         ConversationState.PostBooking, ConversationState.Handoff, ConversationState.Closed,
     };
 
-    // label -> the message a patient actually sends
+    // label -> the message a patient actually sends. "service name" names a DIFFERENT
+    // service from the cleaning draft, so the switch rules are genuinely exercised. The
+    // refusal is a negated agreement, the case that must never confirm.
     private static readonly (string Label, string Text)[] Inputs =
     {
         ("affirmative", "تمام"),
@@ -68,11 +70,54 @@ public class StateInputMatrixTests
         ("gibberish", "asdkjhasd"),
         ("price question", "الأسعار كام؟"),
         ("bare time", "١٢:٠٠"),
-        ("service name", "تنظيف الأسنان"),
+        ("service name", "تبييض الأسنان"),
         ("off-topic", "بتفتحوا فرع في القاهرة؟"),
         ("english", "how much is whitening?"),
         ("emoji only", "😀"),
         ("two intents", "عايز احجز تنظيف وكمان عايز اعرف الأسعار"),
+    };
+
+    // The decided behaviour for every cell, in the Inputs order above.
+    private static readonly Dictionary<ConversationState, string[]> Expected = new()
+    {
+        [ConversationState.New] = new[]
+        {
+            "Greeting", "Greeting", "CancelAck", "Greeting", "Info", "Greeting",
+            "ServiceDetails", "Greeting", "ServiceDetails", "Greeting", "ServiceDetails",
+        },
+        [ConversationState.AwaitingService] = new[]
+        {
+            "Clarify", "Clarify", "CancelAck", "Clarify", "Info", "Clarify",
+            "ServiceDetails", "Clarify", "ServiceDetails", "Clarify", "ServiceDetails",
+        },
+        [ConversationState.AwaitingBookIntent] = new[]
+        {
+            "SlotsOffer", "BookIntentOptions", "CancelAck", "BookIntentOptions", "Info", "BookingSummary",
+            "ServiceDetails", "BookIntentOptions", "ServiceDetails", "BookIntentOptions", "ServiceDetails",
+        },
+        [ConversationState.AwaitingSlot] = new[]
+        {
+            "BookingSummary", "PickASlot", "CancelAck", "PickASlot", "Info", "BookingSummary",
+            "SlotsOffer", "PickASlot", "ServiceDetails", "PickASlot", "ServiceDetails",
+        },
+        [ConversationState.AwaitingConfirm] = new[]
+        {
+            "Confirmed", "ConfirmOptions", "CancelAck", "ConfirmOptions", "Info", "BookingSummary",
+            "SlotsOffer", "ConfirmOptions", "ServiceDetails", "ConfirmOptions", "ServiceDetails",
+        },
+        [ConversationState.Booked] = new[]
+        {
+            "PostBooking", "PostBooking", "CancelAck", "PostBooking", "Info", "SlotsOffer",
+            "ServiceDetails", "PostBooking", "ServiceDetails", "PostBooking", "ServiceDetails",
+        },
+        [ConversationState.PostBooking] = new[]
+        {
+            "PostBooking", "PostBooking", "CancelAck", "PostBooking", "Info", "SlotsOffer",
+            "ServiceDetails", "PostBooking", "ServiceDetails", "PostBooking", "ServiceDetails",
+        },
+        // A human owns a handed-off conversation; a closed one reopens as New. Silent.
+        [ConversationState.Handoff] = Enumerable.Repeat("Silence", 11).ToArray(),
+        [ConversationState.Closed] = Enumerable.Repeat("Silence", 11).ToArray(),
     };
 
     private static ConversationTurn Turn(ConversationState state, string text)
@@ -132,6 +177,9 @@ public class StateInputMatrixTests
             ButtonMessage b when b.Body == BotMessages.Get("not_understood_confirm", lang)
                 || b.Body == BotMessages.Get("confirm_still_pending", lang) => "ConfirmOptions",
             ButtonMessage b when b.Body == BotMessages.Get("unknown_first", lang) => "Clarify",
+            ButtonMessage b when b.Body == BotMessages.Get("post_booking_body", lang) => "PostBooking",
+            // Checked before the button-id branches: this card also carries book:now.
+            ButtonMessage b when Intro(b.Body, BotMessages.Get("book_intent_options", lang)) => "BookIntentOptions",
             ButtonMessage b when Intro(b.Body, BotMessages.Get("pick_a_slot", lang)) => "PickASlot",
             ButtonMessage b when b.Body == BotMessages.Get("more_slots_handoff", lang) => "TeamHelpOffer",
             ButtonMessage b when b.Buttons.Any(x => x.Id == "book:confirm") => "BookingSummary",
@@ -146,18 +194,28 @@ public class StateInputMatrixTests
     [Fact]
     public void State_by_input_matrix_holds_the_universal_invariants()
     {
-        _out.WriteLine("| state | input | class |");
-        _out.WriteLine("|---|---|---|");
+        _out.WriteLine("| state | input | expected | actual | verdict |");
+        _out.WriteLine("|---|---|---|---|---|");
+
+        var failures = new List<string>();
 
         foreach (var state in States)
         {
-            foreach (var (label, text) in Inputs)
+            for (var i = 0; i < Inputs.Length; i++)
             {
+                var (label, text) = Inputs[i];
                 var turn = Turn(state, text);
                 var lang = turn.DetectedLanguage;
                 var result = Machine.Handle(turn);
                 var cls = Classify(result, lang);
-                _out.WriteLine($"| {state} | {label} | {cls} |");
+                var want = Expected[state][i];
+                var verdict = cls == want ? "pass" : "FAIL";
+                if (verdict == "FAIL")
+                {
+                    failures.Add($"{state} / {label}: expected {want}, got {cls}");
+                }
+
+                _out.WriteLine($"| {state} | {label} | {want} | {cls} | {verdict} |");
 
                 var where = $"{state} / {label}";
 
@@ -183,18 +241,24 @@ public class StateInputMatrixTests
                     Assert.Equal(ConversationState.AwaitingConfirm, state);
                 }
 
-                // A cancel word cancels in every state; a refusal never confirms.
-                if (label == "cancel")
+                // A cancel word cancels in every state where the bot speaks at all.
+                if (label == "cancel" && cls != "Silence")
                 {
                     Assert.Equal("CancelAck", cls);
                 }
 
+                // MUST NEVER: a refusal — here a negated agreement ("مش ماشي") — confirms
+                // a booking. That is the same failure as confirming a time the patient
+                // never accepted.
                 if (label == "refusal")
                 {
                     Assert.NotEqual("Confirmed", cls);
+                    Assert.Null(result.Booking);
                 }
             }
         }
+
+        Assert.True(failures.Count == 0, "Matrix cells off the decided behaviour:\n" + string.Join("\n", failures));
     }
 
     private static string Body(OutboundMessage message) => message switch
