@@ -12,3 +12,6 @@ obj/
 node_modules/
 dist/
 .angular/
+
+# Agent working rules: kept locally, not published
+CLAUDE.md
