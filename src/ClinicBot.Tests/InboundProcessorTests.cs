@@ -86,17 +86,46 @@ public class InboundProcessorTests
         public Task<bool> IsHealthyAsync(CancellationToken ct = default) => Task.FromResult(true);
     }
 
+    /// <summary>Captures who each message went to, so the clinic's own copy can be told
+    /// apart from the patient's. Can be made to fail like the Graph API would.</summary>
+    private sealed class RecordingSender : IWhatsAppSender
+    {
+        private readonly string? _failFor;
+        public readonly List<(string Recipient, string? WaId, string Body)> Sent = new();
+
+        public RecordingSender(string? failForRecipient = null) => _failFor = failForRecipient;
+
+        public Task<SendResult> SendAsync(
+            string recipientUserId, string? recipientWaId, OutboundMessage message, CancellationToken ct = default)
+        {
+            var body = message switch
+            {
+                TextMessage t => t.Body,
+                ButtonMessage b => b.Body,
+                ListMessage l => l.Body,
+                _ => string.Empty,
+            };
+
+            Sent.Add((recipientUserId, recipientWaId, body));
+            return Task.FromResult(_failFor is not null && recipientUserId == _failFor
+                ? new SendResult(false, null, "131047")
+                : new SendResult(true, "wamid.OUT." + Sent.Count, null));
+        }
+    }
+
     private static InboundProcessor Processor(
-        AppDbContext db, IReplyComposer? composer = null, ICalendarService? calendar = null)
+        AppDbContext db, IReplyComposer? composer = null, ICalendarService? calendar = null,
+        IWhatsAppSender? sender = null, string? notifyClinicNumber = null)
         => new(
             db,
-            Options.Create(new BotOptions { ClinicSlug = Slug }),
+            Options.Create(new BotOptions { ClinicSlug = Slug, NotifyClinicNumber = notifyClinicNumber }),
             Options.Create(new WhatsAppOptions { PhoneNumberId = PhoneId }),
             new RuleBasedIntentInterpreter(),
             new ConversationStateMachine(new ClinicBot.Domain.Booking.SlotService()),
-            new LoggingWhatsAppSender(NullLogger<LoggingWhatsAppSender>.Instance),
+            sender ?? new LoggingWhatsAppSender(NullLogger<LoggingWhatsAppSender>.Instance),
             composer ?? new NullReplyComposer(), // default: the specified wording, verbatim
             calendar ?? new RecordingCalendar(),
+            new ClinicBot.Domain.Booking.SlotService(),
             NullLogger<InboundProcessor>.Instance);
 
     [Fact]
@@ -576,6 +605,222 @@ public class InboundProcessorTests
         var appointment = await db.Appointments.SingleAsync(a => a.ClinicId == clinic.Id);
         Assert.Equal(AppointmentStatus.Booked, appointment.Status);
         Assert.Equal("201234567890", (await db.Patients.FirstAsync(p => p.Id == patient.Id)).WaId);
+
+        await tx.RollbackAsync();
+    }
+
+    // --- the clinic's own copy, and the slot race ---
+
+    private sealed record Fixture(Clinic Clinic, Service Service, Patient Patient, Conversation Conversation, DateTime StartUtc);
+
+    /// <summary>A patient one tap away from a booking: the slot is already chosen and the
+    /// conversation is waiting on the confirmation.</summary>
+    private static async Task<Fixture> ReadyToConfirmAsync(AppDbContext db)
+    {
+        var clinic = new Clinic
+        {
+            Id = Guid.NewGuid(), Slug = Slug, NameAr = "ع", NameEn = "C", Timezone = "Asia/Dubai",
+            Currency = "AED", PhoneDisplay = "+000", AddressAr = "دبي", AddressEn = "Dubai",
+            SlotMinutes = 30, BookingHorizonDays = 7, MinLeadMinutes = 120, ReminderOffsetMinutes = 2,
+            IsDemo = true, CreatedAt = DateTime.UtcNow,
+        };
+        db.Clinics.Add(clinic);
+
+        var service = new Service
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, Code = "cleaning", NameAr = "تنظيف", NameEn = "Cleaning",
+            DescriptionAr = "x", DescriptionEn = "x", DurationMinutes = 30, PriceAmount = 250m,
+            IsActive = true, SortOrder = 1, CreatedAt = DateTime.UtcNow,
+        };
+        db.Services.Add(service);
+
+        // Open every day, so the replacement offer always has somewhere to go.
+        for (short day = 0; day < 7; day++)
+        {
+            db.WorkingHours.Add(new WorkingHour
+            {
+                Id = Guid.NewGuid(), ClinicId = clinic.Id, DayOfWeek = day, IsClosed = false,
+                OpensAt = new TimeOnly(9, 0), ClosesAt = new TimeOnly(18, 0),
+            });
+        }
+
+        var patient = new Patient
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, UserId = "EG.PROC.TEST", WaId = "201234567890",
+            Username = "Proc_Tester", ProfileName = "Proc Tester", PreferredLanguage = "ar",
+            FirstSeenAt = DateTime.UtcNow, LastSeenAt = DateTime.UtcNow,
+        };
+        db.Patients.Add(patient);
+
+        // Two days out at 10:00 Dubai: inside working hours and past the lead window.
+        var startUtc = DateTime.SpecifyKind(DateTime.UtcNow.Date.AddDays(2).AddHours(6), DateTimeKind.Utc);
+        var chosen = new[] { new OfferedSlot(startUtc, "١٠:٠٠", "10:00", "١٠:٠٠", "10:00") };
+        var conversation = new Conversation
+        {
+            Id = Guid.NewGuid(), ClinicId = clinic.Id, PatientId = patient.Id,
+            State = ConversationState.AwaitingConfirm, Language = "ar", Status = ConversationStatus.Bot,
+            PendingServiceId = service.Id, OfferedSlots = JsonSerializer.Serialize(chosen),
+            CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow,
+        };
+        db.Conversations.Add(conversation);
+        await db.SaveChangesAsync();
+
+        return new Fixture(clinic, service, patient, conversation, startUtc);
+    }
+
+    private const string ClinicNumber = "97141234567";
+
+    [Fact]
+    public async Task A_booking_tells_the_clinic_on_its_own_number()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var f = await ReadyToConfirmAsync(db);
+
+        var sender = new RecordingSender();
+        await Processor(db, sender: sender, notifyClinicNumber: ClinicNumber)
+            .ProcessAsync(ButtonReply("book:confirm", "wamid.NOTIFY1"));
+
+        var appointment = await db.Appointments.SingleAsync(a => a.ClinicId == f.Clinic.Id);
+
+        // The patient's confirmation AND the clinic's copy, to different recipients.
+        var toClinic = Assert.Single(sender.Sent.Where(s => s.Recipient == ClinicNumber));
+        Assert.Contains(appointment.BookingNumber, toClinic.Body);
+        Assert.Contains("تنظيف", toClinic.Body);
+        Assert.Contains("Proc Tester", toClinic.Body);
+        Assert.Contains(sender.Sent, s => s.Recipient == f.Patient.UserId); // the patient still got theirs
+
+        await tx.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task A_handoff_tells_the_clinic_on_its_own_number()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var f = await ReadyToConfirmAsync(db);
+
+        var sender = new RecordingSender();
+        // A medical question: the bot promises the patient that the team will reply.
+        await Processor(db, sender: sender, notifyClinicNumber: ClinicNumber)
+            .ProcessAsync(TextMsg("عندي ألم، محتاج مضاد حيوي؟", "wamid.NOTIFY2"));
+
+        Assert.Equal(ConversationStatus.Handoff,
+            (await db.Conversations.FirstAsync(c => c.Id == f.Conversation.Id)).Status);
+
+        var toClinic = Assert.Single(sender.Sent.Where(s => s.Recipient == ClinicNumber));
+        Assert.Contains("Proc Tester", toClinic.Body);
+        Assert.Contains("مضاد حيوي", toClinic.Body); // the clinic sees what was actually asked
+
+        await tx.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task No_clinic_number_configured_sends_the_clinic_nothing()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var f = await ReadyToConfirmAsync(db);
+
+        var sender = new RecordingSender();
+        await Processor(db, sender: sender).ProcessAsync(ButtonReply("book:confirm", "wamid.NOTIFY3"));
+
+        Assert.NotEmpty(await db.Appointments.Where(a => a.ClinicId == f.Clinic.Id).ToListAsync());
+        Assert.All(sender.Sent, s => Assert.Equal(f.Patient.UserId, s.Recipient));
+
+        await tx.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task A_failed_clinic_notification_never_costs_the_patient_their_booking()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var f = await ReadyToConfirmAsync(db);
+
+        // The clinic's number is outside the 24-hour window, so Meta refuses that send.
+        var sender = new RecordingSender(failForRecipient: ClinicNumber);
+        await Processor(db, sender: sender, notifyClinicNumber: ClinicNumber)
+            .ProcessAsync(ButtonReply("book:confirm", "wamid.NOTIFY4"));
+
+        var appointment = await db.Appointments.SingleAsync(a => a.ClinicId == f.Clinic.Id);
+        Assert.Equal(AppointmentStatus.Booked, appointment.Status);
+        var confirmation = await db.Messages.FirstAsync(
+            m => m.ConversationId == f.Conversation.Id && m.Direction == MessageDirection.Out);
+        Assert.Contains(appointment.BookingNumber, confirmation.Body!);
+
+        await tx.RollbackAsync();
+    }
+
+    /// <summary>
+    /// THE RACE. Another patient takes the slot between the availability read and the
+    /// write, so the unique index refuses the row. The loser must be told the time was
+    /// just taken and offered real alternatives — never silence, and never a confirmation
+    /// for a booking that was never saved.
+    /// </summary>
+    [Fact]
+    public async Task Losing_the_slot_race_tells_the_patient_instead_of_confirming_nothing()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var f = await ReadyToConfirmAsync(db);
+
+        // The competing booking appears only once, and only after the processor has read
+        // availability — which is exactly when a real race happens.
+        var raced = false;
+        db.SavingChanges += (_, _) =>
+        {
+            if (raced)
+            {
+                return;
+            }
+
+            raced = true;
+            db.Database.ExecuteSqlRaw(
+                """
+                INSERT INTO appointments
+                    (id, clinic_id, patient_id, conversation_id, service_id, booking_number,
+                     starts_at, ends_at, status, price_amount, currency, calendar_sync, created_at, updated_at)
+                VALUES
+                    ({0}, {1}, {2}, {3}, {4}, 'SL-RACE', {5}, {6}, 'booked', 250, 'AED', 'pending', now(), now())
+                """,
+                Guid.NewGuid(), f.Clinic.Id, f.Patient.Id, f.Conversation.Id, f.Service.Id,
+                f.StartUtc, f.StartUtc.AddMinutes(30));
+        };
+
+        var sender = new RecordingSender();
+        await Processor(db, sender: sender).ProcessAsync(ButtonReply("book:confirm", "wamid.RACE"));
+
+        Assert.True(raced, "the competing booking was never inserted");
+
+        // The winner's row is the only one at that time; the loser got no appointment.
+        var atThatTime = await db.Appointments
+            .Where(a => a.ClinicId == f.Clinic.Id && a.StartsAt == f.StartUtc).ToListAsync();
+        Assert.Equal("SL-RACE", Assert.Single(atThatTime).BookingNumber);
+        Assert.Empty(await db.ReminderOutbox.Where(r => r.AppointmentId != atThatTime[0].Id).ToListAsync());
+
+        // And the loser was told, with fresh slots to pick from — not silence.
+        var reply = Assert.Single(sender.Sent);
+        Assert.Contains(BotMessages.Get("slot_taken", "ar"), reply.Body); // after the "يا {name}" prefix
+        Assert.DoesNotContain("تم تأكيد حجزك", reply.Body);
+
+        var after = await db.Conversations.FirstAsync(c => c.Id == f.Conversation.Id);
+        Assert.Equal(ConversationState.AwaitingSlot, after.State);
 
         await tx.RollbackAsync();
     }

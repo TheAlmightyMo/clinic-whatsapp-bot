@@ -102,6 +102,16 @@ public static class BotMessages
         ["slot_taken"] = new(
             "الوقت ده اتحجز للتو. دي أقرب مواعيد تانية:",
             "That time was just taken. Here are the next available ones:"),
+        // Clinic-facing, not patient-facing: the two messages sent to the clinic's own
+        // number so a booking or a handoff reaches a person instead of waiting in a
+        // dashboard nobody has open. Kept here so every word the bot sends is in one file.
+        ["clinic_new_booking"] = new(
+            "حجز جديد 🦷\nرقم الحجز: {booking_number}\nالخدمة: {name}\nالوقت: {slot_label}\nالمريض: {patient}",
+            "New booking 🦷\nBooking number: {booking_number}\nService: {name}\nTime: {slot_label}\nPatient: {patient}"),
+        ["clinic_handoff"] = new(
+            "محادثة محتاجة ردّ من الفريق 💬\nالسبب: {reason}\nالمريض: {patient}\nآخر رسالة: {last_message}",
+            "A conversation needs the team 💬\nReason: {reason}\nPatient: {patient}\nLast message: {last_message}"),
+
         ["unsupported_media"] = new(
             "معلش، مش بقدر أفتح الصور والرسايل الصوتية. اكتبلي بالكتابة وأنا أساعدك.",
             "Sorry, I can't open images or voice notes. Please type your message."),

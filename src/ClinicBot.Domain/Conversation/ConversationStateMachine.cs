@@ -573,6 +573,17 @@ public sealed class ConversationStateMachine
             OutboundPlan.Of(new TextMessage(BotMessages.Get("cancel_ack", lang))), "cancelled");
     }
 
+    /// <summary>
+    /// The slot was taken between offering it and writing the booking — the database's
+    /// unique index refused the row. The patient must be told that and offered the real
+    /// alternatives: a turn that ends in silence is worse than any wrong word, and here
+    /// the patient would otherwise be holding a confirmation for a booking that does not
+    /// exist. The turn must already carry the winning appointment in its booked slots, so
+    /// the fresh offer cannot include it again.
+    /// </summary>
+    public TransitionResult SlotJustTaken(ConversationTurn turn)
+        => SlotTaken(turn, turn.DetectedLanguage);
+
     private TransitionResult SlotTaken(ConversationTurn turn, string lang)
     {
         var service = FindPending(turn);

@@ -11,6 +11,7 @@ using ClinicBot.Infrastructure.WhatsApp;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Npgsql;
 
 namespace ClinicBot.Infrastructure.Queue;
 
@@ -32,6 +33,8 @@ public sealed class InboundProcessor
     private readonly IWhatsAppSender _sender;
     private readonly IReplyComposer _composer;
     private readonly ICalendarService _calendar;
+    private readonly SlotService _slots;
+    private readonly string? _notifyClinicNumber;
     private readonly ILogger<InboundProcessor> _logger;
 
     public InboundProcessor(
@@ -43,9 +46,12 @@ public sealed class InboundProcessor
         IWhatsAppSender sender,
         IReplyComposer composer,
         ICalendarService calendar,
+        SlotService slots,
         ILogger<InboundProcessor> logger)
     {
         _db = db;
+        _slots = slots;
+        _notifyClinicNumber = bot.Value.NotifyClinicNumber;
         _clinicSlug = bot.Value.ClinicSlug;
         _phoneNumberId = whatsApp.Value.PhoneNumberId;
         _interpreter = interpreter;
@@ -239,36 +245,71 @@ public sealed class InboundProcessor
             PhoneMissing: string.IsNullOrEmpty(patient.WaId));
 
         var result = _stateMachine.Handle(turn);
-
-        conversation.State = result.State;
-        conversation.Status = result.Status;
-        conversation.HandoffReason = result.HandoffReason;
-        if (result.HandoffReason is not null)
-        {
-            conversation.HandoffAt = now;
-        }
-
-        conversation.UnknownStreak = result.UnknownStreak;
-        if (result.PendingServiceId is not null)
-        {
-            conversation.PendingServiceId = result.PendingServiceId;
-        }
-
-        conversation.Language = result.Language;
-        conversation.UpdatedAt = now;
-
-        if (result.OfferedSlots is not null)
-        {
-            conversation.OfferedSlots = JsonSerializer.Serialize(result.OfferedSlots);
-            conversation.SlotRound = result.SlotRound;
-        }
+        Apply(result);
 
         // T13: the machine decided to book; we persist the appointment + reminder and
         // learn the booking_number, which the confirmation message still needs.
         string? bookingNumber = null;
         if (result.Booking is { } request)
         {
-            bookingNumber = await CreateBookingAsync(conversation, patient, clinic, request, now, ct);
+            var booking = await CreateBookingAsync(conversation, patient, clinic, request, now, ct);
+
+            // The booking is written BEFORE the patient is told about it. The unique index
+            // is the real arbiter of a race, so a confirmation sent first would leave the
+            // loser holding a booking number for a row that was never saved. If the index
+            // refuses it, the turn becomes "that time was just taken" with fresh slots —
+            // never silence (instinct).
+            if (await SlotWasTakenAsync(booking, ct))
+            {
+                var withWinner = turn with
+                {
+                    BookedSlots = booked.Append(new BookedSlot(request.StartUtc, request.EndUtc)).ToList(),
+                };
+
+                result = _stateMachine.SlotJustTaken(withWinner);
+                Apply(result);
+                _logger.LogWarning(
+                    "Slot {Start:o} was taken while booking it; offered the next available instead", request.StartUtc);
+            }
+            else
+            {
+                bookingNumber = booking.Appointment.BookingNumber;
+                await NotifyClinicOfBookingAsync(clinic, patient, services, booking.Appointment, ct);
+            }
+        }
+
+        // A new handoff: tell the clinic, because the patient has just been promised that
+        // someone will reply. The handed-off state itself is silent, so this fires once,
+        // on the transition into it.
+        if (result.HandoffReason is { } handedOff && turn.CurrentState != ConversationState.Handoff)
+        {
+            await NotifyClinicOfHandoffAsync(patient, handedOff, message.Text, ct);
+        }
+
+        void Apply(TransitionResult applied)
+        {
+            conversation.State = applied.State;
+            conversation.Status = applied.Status;
+            conversation.HandoffReason = applied.HandoffReason;
+            if (applied.HandoffReason is not null)
+            {
+                conversation.HandoffAt = now;
+            }
+
+            conversation.UnknownStreak = applied.UnknownStreak;
+            if (applied.PendingServiceId is not null)
+            {
+                conversation.PendingServiceId = applied.PendingServiceId;
+            }
+
+            conversation.Language = applied.Language;
+            conversation.UpdatedAt = now;
+
+            if (applied.OfferedSlots is not null)
+            {
+                conversation.OfferedSlots = JsonSerializer.Serialize(applied.OfferedSlots);
+                conversation.SlotRound = applied.SlotRound;
+            }
         }
 
         // The bot told the patient the booking is cancelled, so the row must not stay
@@ -434,7 +475,112 @@ public sealed class InboundProcessor
     /// double booking (CONSTITUTION art. 5; the machine also pre-checks). Returns the
     /// assigned booking_number for the confirmation message.
     /// </summary>
-    private async Task<string> CreateBookingAsync(
+    /// <summary>
+    /// Tells the clinic, on its own WhatsApp number, that a booking was made. The patient
+    /// gets a confirmation; without this nobody tells the clinic, and the owner has to
+    /// keep the dashboard open to find out. Never allowed to affect the patient's turn: a
+    /// failure here is logged and nothing more.
+    /// </summary>
+    private async Task NotifyClinicOfBookingAsync(
+        Clinic clinic, Patient patient, IReadOnlyList<Service> services, Appointment appointment, CancellationToken ct)
+    {
+        var service = services.FirstOrDefault(s => s.Id == appointment.ServiceId);
+        // The clinic's own copy is always Arabic; the patient's language is the patient's.
+        var (labelAr, _) = _slots.Label(appointment.StartsAt, clinic);
+
+        var body = BotMessages.Get("clinic_new_booking", "ar")
+            .Replace("{booking_number}", appointment.BookingNumber)
+            .Replace("{name}", service is null ? string.Empty : service.NameAr)
+            .Replace("{slot_label}", labelAr)
+            .Replace("{patient}", PatientLabel(patient));
+
+        await NotifyClinicAsync(body, "booking " + appointment.BookingNumber, ct);
+    }
+
+    /// <summary>
+    /// Tells the clinic that a conversation is waiting for a human. The handoff message
+    /// promises the patient that someone will reply; until this existed, nothing actually
+    /// reached a person, so the promise depended on somebody watching the dashboard.
+    /// </summary>
+    private async Task NotifyClinicOfHandoffAsync(
+        Patient patient, HandoffReason reason, string? lastMessage, CancellationToken ct)
+    {
+        var body = BotMessages.Get("clinic_handoff", "ar")
+            .Replace("{reason}", reason.ToString())
+            .Replace("{patient}", PatientLabel(patient))
+            .Replace("{last_message}", Trim(lastMessage, 160));
+
+        await NotifyClinicAsync(body, "handoff (" + reason + ")", ct);
+    }
+
+    private async Task NotifyClinicAsync(string body, string what, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(_notifyClinicNumber))
+        {
+            return; // not configured: the dashboard stays the only channel
+        }
+
+        try
+        {
+            // The clinic is addressed by its phone number, so both arguments carry it.
+            var send = await _sender.SendAsync(_notifyClinicNumber, _notifyClinicNumber, new TextMessage(body), ct);
+            if (!send.Success)
+            {
+                _logger.LogWarning("Could not tell the clinic about {What}: error {Code}", what, send.ErrorCode);
+            }
+        }
+        catch (Exception ex)
+        {
+            // The patient's booking must never fail because the clinic's copy did.
+            _logger.LogWarning(ex, "Telling the clinic about {What} threw", what);
+        }
+    }
+
+    private static string PatientLabel(Patient patient)
+        => PatientNameRules.LooksLikeReal(patient.ProfileName) ? patient.ProfileName! : patient.WaId ?? patient.UserId;
+
+    private static string Trim(string? text, int max)
+    {
+        var t = text?.Replace('\n', ' ').Trim();
+        return string.IsNullOrEmpty(t) ? "-" : t.Length <= max ? t : t[..max] + "…";
+    }
+
+    /// <summary>An appointment written to the change tracker but not yet committed, with
+    /// the rows that must be withdrawn with it if the unique index refuses the slot.</summary>
+    private sealed record DraftBooking(Appointment Appointment, ReminderOutbox Reminder, ConversationEvent Event);
+
+    /// <summary>
+    /// Commits the drafted booking and reports whether the slot had already gone. A
+    /// unique violation on (clinic_id, starts_at) for booked rows means another patient
+    /// won the race: the draft is withdrawn so the turn can continue as "that time was
+    /// just taken". Any other failure is left to the caller's normal save.
+    /// </summary>
+    private async Task<bool> SlotWasTakenAsync(DraftBooking booking, CancellationToken ct)
+    {
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+            return false;
+        }
+        catch (DbUpdateException ex) when (IsSlotRaceViolation(ex))
+        {
+            // SaveChanges is transactional, so nothing was written. Drop just the booking
+            // rows; the rest of the turn is still valid and saves at the end.
+            _db.Entry(booking.Appointment).State = EntityState.Detached;
+            _db.Entry(booking.Reminder).State = EntityState.Detached;
+            _db.Entry(booking.Event).State = EntityState.Detached;
+            return true;
+        }
+    }
+
+    /// <summary>True for the (clinic_id, starts_at) unique index on booked rows — the
+    /// double-booking guard — and not for any other unique violation.</summary>
+    private static bool IsSlotRaceViolation(DbUpdateException ex)
+        => ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation } pg
+            && pg.ConstraintName is { } name
+            && name.Contains("clinic_start_booked", StringComparison.Ordinal);
+
+    private async Task<DraftBooking> CreateBookingAsync(
         Conversation conversation, Patient patient, Clinic clinic, BookingRequest request, DateTime now, CancellationToken ct)
     {
         // Seed carries SL-1001/SL-1002, so the first real booking is SL-1003. The
@@ -452,19 +598,21 @@ public sealed class InboundProcessor
         };
         _db.Appointments.Add(appointment);
 
-        _db.ReminderOutbox.Add(new ReminderOutbox
+        var reminder = new ReminderOutbox
         {
             Id = UuidV7.NewGuid(), AppointmentId = appointment.Id,
             DueAt = request.StartUtc.AddMinutes(-clinic.ReminderOffsetMinutes), CreatedAt = now,
-        });
+        };
+        _db.ReminderOutbox.Add(reminder);
 
-        _db.ConversationEvents.Add(new ConversationEvent
+        var bookingEvent = new ConversationEvent
         {
             Id = UuidV7.NewGuid(), ConversationId = conversation.Id, Type = ConversationEventType.Booking,
             Detail = JsonSerializer.Serialize(new { bookingNumber }), CreatedAt = now,
-        });
+        };
+        _db.ConversationEvents.Add(bookingEvent);
 
-        return bookingNumber;
+        return new DraftBooking(appointment, reminder, bookingEvent);
     }
 
     private static OutboundMessage WithBookingNumber(OutboundMessage message, string bookingNumber) => message switch

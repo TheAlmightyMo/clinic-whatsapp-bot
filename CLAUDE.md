@@ -22,6 +22,14 @@ Rules that cannot be broken:
 - Code, comments and identifiers in English. Package versions pinned.
 - dotnet build and dotnet test green before any commit.
 
+Known gap, deliberately left for the first paying client: the double-booking guard is a
+partial unique index on (clinic_id, starts_at) for booked rows, so it catches two
+bookings at the SAME start instant but not an overlap at a different start — a 60-minute
+treatment at 11:00 against a 30-minute one at 11:30. The application pre-check in
+ConversationStateMachine covers the normal path; closing the gap properly means a
+PostgreSQL exclusion constraint over a tstzrange, which is a bigger change than the
+demo needs. Do not "fix" it with application-side locking.
+
 A test proves the code does what was decided. It does not prove the decision was right.
 So when a new finding contradicts a passing test, re-examine the decision, not the
 finding. Do not treat the test as the answer and the report as the mistake.
