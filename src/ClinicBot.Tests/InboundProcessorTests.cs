@@ -765,6 +765,67 @@ public class InboundProcessorTests
     }
 
     /// <summary>
+    /// THE RULE, on the cancellation path: the bot says "booking SL-xxxx is cancelled",
+    /// which is a claim about a committed row. The row must already read Cancelled by the
+    /// time that message goes out — a patient told their booking is gone while it is still
+    /// live is the same failure as a confirmation for a booking that was never written.
+    /// </summary>
+    [Fact]
+    public async Task The_cancellation_is_committed_before_the_patient_is_told()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var f = await ReadyToConfirmAsync(db);
+
+        await Processor(db).ProcessAsync(ButtonReply("book:confirm", "wamid.RULE1"));
+        var appointment = await db.Appointments.SingleAsync(a => a.ClinicId == f.Clinic.Id);
+
+        // The status is read from the database at the moment the send happens, so the
+        // assertion is about ordering, not about the final state.
+        AppointmentStatus? statusWhenTold = null;
+        var sender = new InspectingSender(body =>
+        {
+            if (body.Contains(appointment.BookingNumber, StringComparison.Ordinal)
+                && body.Contains("تم إلغاء حجزك", StringComparison.Ordinal))
+            {
+                statusWhenTold = db.Appointments.AsNoTracking().Single(a => a.Id == appointment.Id).Status;
+            }
+        });
+
+        await Processor(db, sender: sender).ProcessAsync(TextMsg("الغي الحجز", "wamid.RULE2"));
+
+        Assert.Equal(AppointmentStatus.Cancelled, statusWhenTold); // already cancelled when claimed
+        Assert.Equal(AppointmentStatus.Cancelled,
+            (await db.Appointments.AsNoTracking().FirstAsync(a => a.Id == appointment.Id)).Status);
+
+        await tx.RollbackAsync();
+    }
+
+    /// <summary>Lets a test look at the database at the exact moment a message is sent.</summary>
+    private sealed class InspectingSender : IWhatsAppSender
+    {
+        private readonly Action<string> _onSend;
+        public InspectingSender(Action<string> onSend) => _onSend = onSend;
+
+        public Task<SendResult> SendAsync(
+            string recipientUserId, string? recipientWaId, OutboundMessage message, CancellationToken ct = default)
+        {
+            _onSend(message switch
+            {
+                TextMessage t => t.Body,
+                ButtonMessage b => b.Body,
+                ListMessage l => l.Body,
+                _ => string.Empty,
+            });
+
+            return Task.FromResult(new SendResult(true, "wamid.INSPECT", null));
+        }
+    }
+
+    /// <summary>
     /// THE RACE. Another patient takes the slot between the availability read and the
     /// write, so the unique index refuses the row. The loser must be told the time was
     /// just taken and offered real alternatives — never silence, and never a confirmation

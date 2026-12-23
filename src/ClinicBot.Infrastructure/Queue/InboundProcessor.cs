@@ -278,14 +278,6 @@ public sealed class InboundProcessor
             }
         }
 
-        // A new handoff: tell the clinic, because the patient has just been promised that
-        // someone will reply. The handed-off state itself is silent, so this fires once,
-        // on the transition into it.
-        if (result.HandoffReason is { } handedOff && turn.CurrentState != ConversationState.Handoff)
-        {
-            await NotifyClinicOfHandoffAsync(patient, handedOff, message.Text, ct);
-        }
-
         void Apply(TransitionResult applied)
         {
             conversation.State = applied.State;
@@ -311,6 +303,8 @@ public sealed class InboundProcessor
                 conversation.SlotRound = applied.SlotRound;
             }
         }
+
+        // (continues below; everything that changes state must happen before the commit)
 
         // The bot told the patient the booking is cancelled, so the row must not stay
         // live: cancel it and stop its reminder (instinct #2).
@@ -359,6 +353,28 @@ public sealed class InboundProcessor
                 Id = UuidV7.NewGuid(), ConversationId = conversation.Id, Type = evt.Type,
                 FromState = evt.FromState, ToState = evt.ToState, Detail = Detail(evt.Detail), CreatedAt = now,
             });
+        }
+
+        // ─── THE COMMIT POINT ───────────────────────────────────────────────────────
+        // THE RULE (instinct): no message that asserts a state change may be sent before
+        // that change is committed. Every state change of this turn — the conversation,
+        // the booking, the cancellation, the events — is written HERE, above the send
+        // loop, so the rule is structural rather than a thing each path remembers. A
+        // confirmation sent first is how a patient ends up holding a booking number for a
+        // row that was never saved, and they turn up for it.
+        // If the commit fails we say NOTHING: silence is bad, but asserting something
+        // that did not happen is worse, and the patient can retry.
+        if (!await CommitStateAsync(conversation.Id, ct))
+        {
+            return;
+        }
+
+        // A new handoff: tell the clinic, because the patient is about to be promised that
+        // someone will reply. After the commit, like every other claim — the handed-off
+        // state is silent afterwards, so this fires once, on the transition into it.
+        if (result.HandoffReason is { } handedOff && turn.CurrentState != ConversationState.Handoff)
+        {
+            await NotifyClinicOfHandoffAsync(patient, handedOff, message.Text, ct);
         }
 
         // One turn sends one message, and never the same message twice in a row
@@ -451,6 +467,28 @@ public sealed class InboundProcessor
                 stored.DeliveryStatus = DeliveryStatus.Failed;
                 stored.ErrorCode = send.ErrorCode;
             }
+        }
+    }
+
+    /// <summary>
+    /// Commits every state change this turn made, before a word is sent about any of
+    /// them. True when the turn may speak. False means nothing was written, so nothing
+    /// may be claimed: the patient hears nothing and can try again, which is recoverable,
+    /// where a confirmation for an uncommitted booking is not.
+    /// </summary>
+    private async Task<bool> CommitStateAsync(Guid conversationId, CancellationToken ct)
+    {
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+            return true;
+        }
+        catch (DbUpdateException ex)
+        {
+            _logger.LogError(
+                ex, "Could not commit the state for conversation {Conversation}; said nothing rather than claiming it",
+                conversationId);
+            return false;
         }
     }
 
