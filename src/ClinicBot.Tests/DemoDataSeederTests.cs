@@ -51,6 +51,19 @@ public class DemoDataSeederTests
         db.Clinics.Add(clinic);
         db.Services.Add(new Service { Id = Guid.NewGuid(), ClinicId = clinic.Id, Code = "whitening", NameAr = "تبييض", NameEn = "Whitening", DescriptionAr = "x", DescriptionEn = "x", DurationMinutes = 60, PriceAmount = 900m, IsActive = true, SortOrder = 2, CreatedAt = now });
         db.Services.Add(new Service { Id = Guid.NewGuid(), ClinicId = clinic.Id, Code = "cleaning", NameAr = "تنظيف", NameEn = "Cleaning", DescriptionAr = "x", DescriptionEn = "x", DurationMinutes = 30, PriceAmount = 250m, IsActive = true, SortOrder = 1, CreatedAt = now });
+
+        // Open Saturday to Thursday, closed Friday (5) — the real clinic's week, so the
+        // guard has something to validate against.
+        foreach (short day in new short[] { 0, 1, 2, 3, 4, 6 })
+        {
+            db.WorkingHours.Add(new WorkingHour
+            {
+                Id = Guid.NewGuid(), ClinicId = clinic.Id, DayOfWeek = day, IsClosed = false,
+                OpensAt = new TimeOnly(9, 0), ClosesAt = new TimeOnly(18, 0),
+            });
+        }
+
+        db.WorkingHours.Add(new WorkingHour { Id = Guid.NewGuid(), ClinicId = clinic.Id, DayOfWeek = 5, IsClosed = true });
         await db.SaveChangesAsync();
 
         var seeder = new DemoDataSeeder(db, Options.Create(new BotOptions { ClinicSlug = Slug }), NullLogger<DemoDataSeeder>.Instance);
@@ -62,6 +75,24 @@ public class DemoDataSeederTests
         Assert.Contains(appts, a => a.BookingNumber == "SL-1002");
         Assert.All(appts, a => Assert.Equal(CalendarSync.Synced, a.CalendarSync));
         Assert.All(appts, a => Assert.True(a.StartsAt > now)); // future bookings
+
+        // THE GUARD: no seeded appointment may fall on a closed day or outside working
+        // hours. An impossible appointment is what gets noticed on camera.
+        var tz = TimeZoneInfo.FindSystemTimeZoneById("Asia/Dubai");
+        foreach (var a in appts)
+        {
+            var startLocal = TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(a.StartsAt, DateTimeKind.Utc), tz);
+            var endLocal = TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(a.EndsAt, DateTimeKind.Utc), tz);
+            Assert.NotEqual(DayOfWeek.Friday, startLocal.DayOfWeek);          // the closed day
+            Assert.True(startLocal.TimeOfDay >= new TimeSpan(9, 0, 0), $"{a.BookingNumber} starts before opening");
+            Assert.True(endLocal.TimeOfDay <= new TimeSpan(18, 0, 0), $"{a.BookingNumber} ends after closing");
+            Assert.Equal(0, startLocal.Minute % clinic.SlotMinutes);          // on the slot grid
+            Assert.Equal(startLocal.Date, endLocal.Date);                      // never spans midnight
+        }
+
+        // And the two never overlap each other.
+        var ordered = appts.OrderBy(a => a.StartsAt).ToList();
+        Assert.True(ordered[0].EndsAt <= ordered[1].StartsAt, "the two demo bookings overlap");
 
         var convos = await db.Conversations.AsNoTracking().Where(c => c.ClinicId == clinic.Id).ToListAsync();
         Assert.Equal(3, convos.Count);

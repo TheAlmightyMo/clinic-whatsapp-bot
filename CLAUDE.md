@@ -21,3 +21,13 @@ Rules that cannot be broken:
 - No medical advice: hand off to the team.
 - Code, comments and identifiers in English. Package versions pinned.
 - dotnet build and dotnet test green before any commit.
+
+A test proves the code does what was decided. It does not prove the decision was right.
+So when a new finding contradicts a passing test, re-examine the decision, not the
+finding. Do not treat the test as the answer and the report as the mistake.
+
+This is not hypothetical. The three offered slots were asserted to be the only bookable
+times, on a decision made to stop the bot confirming a time nobody accepted. The
+assertion held, the suite stayed green, and the bot told patients that free slots were
+unavailable until a finding contradicted the test. The decision was wrong, the test was
+faithful to it, and being green is what kept it alive.

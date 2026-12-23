@@ -809,7 +809,7 @@ public sealed class ConversationStateMachine
     private static OfferedSlot ToOffered(SlotOption s)
         => new(s.StartUtc, s.LabelAr, s.LabelEn, s.ShortAr, s.ShortEn);
 
-    private static TransitionResult SlotsOffer(
+    private TransitionResult SlotsOffer(
         ConversationTurn turn, string lang, IReadOnlyList<SlotOption> slots, int round = 0,
         string headerKey = "slots_offer_body", Service? service = null)
     {
@@ -831,6 +831,15 @@ public sealed class ConversationStateMachine
             offered.Add(new OfferedSlot(s.StartUtc, s.LabelAr, s.LabelEn, s.ShortAr, s.ShortEn));
         }
 
+        // The three buttons are a shortlist; this line states the real range and invites a
+        // specific time. With the shortlist no longer the boundary of availability, any
+        // free time the patient names is booked (instinct #8).
+        var range = BookingRange(turn, lang, slots[0].StartUtc);
+        if (range is not null)
+        {
+            body.Append('\n').Append(range);
+        }
+
         return new TransitionResult
         {
             State = ConversationState.AwaitingSlot,
@@ -846,13 +855,53 @@ public sealed class ConversationStateMachine
                 service is null ? null : Name(service, lang),
                 SlotLabels: offered.Select(o => lang == "en" ? o.LabelEn : o.LabelAr).ToList(),
                 PatientName: round == 0 ? FirstName(turn) : null,
-                OtherServiceNames: service is null ? null : OtherNames(turn, service, lang)),
+                OtherServiceNames: service is null ? null : OtherNames(turn, service, lang),
+                BookingRange: range),
             Events = new TransitionEvent[]
             {
                 new(ConversationEventType.StateTransition, turn.CurrentState.ToString(), ConversationState.AwaitingSlot.ToString()),
                 new(ConversationEventType.Intent, Detail: "slots_offered"),
             },
         };
+    }
+
+    /// <summary>
+    /// "Or tell me any time — every {slot} minutes from {open} to {close}", built from the
+    /// REAL working hours of the day being offered, never a hardcoded range. Null when the
+    /// hours for that day are unknown, so the bot states no range it cannot keep.
+    /// </summary>
+    private string? BookingRange(ConversationTurn turn, string lang, DateTime firstSlotUtc)
+    {
+        if (turn.WorkingHours is null || turn.Clinic.SlotMinutes <= 0)
+        {
+            return null;
+        }
+
+        var day = (short)(int)_slotService.ToClinicLocal(firstSlotUtc, turn.Clinic).DayOfWeek;
+        var hours = turn.WorkingHours.FirstOrDefault(w => w.DayOfWeek == day);
+        if (hours is null || hours.IsClosed || hours.OpensAt is null || hours.ClosesAt is null)
+        {
+            return null;
+        }
+
+        return BotMessages.Get("slots_range_hint", lang)
+            .Replace("{slot}", Num(turn.Clinic.SlotMinutes, lang))
+            .Replace("{open}", ClockLabel(hours.OpensAt.Value, lang))
+            .Replace("{close}", ClockLabel(hours.ClosesAt.Value, lang));
+    }
+
+    /// <summary>A time of day as the patient reads it: "٩ صباحاً" / "9 AM". Minutes are
+    /// shown only when the hour is not on the hour.</summary>
+    private static string ClockLabel(TimeOnly time, string lang)
+    {
+        var hour12 = ((time.Hour + 11) % 12) + 1;
+        var clock = time.Minute == 0
+            ? Num(hour12, lang)
+            : Num(hour12, lang) + ":" + (lang == "ar" && time.Minute < 10 ? "\u0660" : string.Empty) + Num(time.Minute, lang);
+
+        return lang == "en"
+            ? clock + (time.Hour < 12 ? " AM" : " PM")
+            : clock + (time.Hour < 12 ? " صباحاً" : " مساءً");
     }
 
     // Re-show the stored slots under a given intro line (not the original offer header),

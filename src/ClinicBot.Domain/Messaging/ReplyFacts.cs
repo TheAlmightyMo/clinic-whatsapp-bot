@@ -26,4 +26,7 @@ public sealed record ReplyFacts(
     string? MissingField = null,
     /// <summary>Names of the clinic's OTHER services. If the composed text mentions any
     /// of these, it is talking about the wrong treatment and is discarded.</summary>
-    IReadOnlyList<string>? OtherServiceNames = null);
+    IReadOnlyList<string>? OtherServiceNames = null,
+    /// <summary>The ready-made line stating the real booking range and inviting a specific
+    /// time. The patient must always see it, so it is kept whatever the composer does.</summary>
+    string? BookingRange = null);

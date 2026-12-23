@@ -166,6 +166,47 @@ public class RecordingScenarioTests
             Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages)).Buttons.Select(b => b.Id));
     }
 
+    // The display decision that follows #8: three buttons for the nearest slots, plus one
+    // line stating the real range, so the shortlist never reads as the whole of
+    // availability. Both halves asserted in one place, with the booking that proves the
+    // line is true rather than decorative.
+    [Fact]
+    public void The_offer_carries_three_buttons_and_the_range_line()
+    {
+        var r = Machine.Handle(Turn(
+            ConversationState.AwaitingBookIntent, new IntentResult(Intent.Unknown, 0.0), "ايوة"));
+
+        var offer = Assert.IsType<ButtonMessage>(Assert.Single(r.Plan.Messages));
+        Assert.Equal(3, offer.Buttons.Count);
+        Assert.Equal(new[] { "slot:1", "slot:2", "slot:3" }, offer.Buttons.Select(b => b.Id));
+
+        // The real hours (09:00-18:00) and the real slot size (30), not a hardcoded range.
+        Assert.Contains("٩ صباحاً", offer.Body);
+        Assert.Contains("٦ مساءً", offer.Body);
+        Assert.Contains("٣٠", offer.Body);
+        Assert.Equal(r.Facts!.BookingRange, offer.Body.Split('\n')[^1]); // the last line, and in the facts
+    }
+
+    [Fact]
+    public void A_time_inside_the_range_but_not_among_the_three_is_booked()
+    {
+        // Exactly what the range line invites: the patient reads "any time from 9 to 6"
+        // and types one the buttons never showed.
+        var offer = Machine.Handle(Turn(
+            ConversationState.AwaitingBookIntent, new IntentResult(Intent.Unknown, 0.0), "ايوة"));
+        var shown = offer.OfferedSlots!;
+
+        var typed = Machine.Handle(Turn(
+            ConversationState.AwaitingSlot,
+            new IntentResult(Intent.BookService, 0.9, "cleaning", RequestedTime: new TimeOnly(17, 0)),
+            "ممكن ٥ بالظبط؟", offered: shown));
+
+        Assert.Equal(ConversationState.AwaitingConfirm, typed.State);
+        var chosen = Assert.Single(typed.OfferedSlots!);
+        Assert.Equal(new DateTime(2026, 12, 21, 13, 0, 0, DateTimeKind.Utc), chosen.StartUtc); // 17:00 Dubai
+        Assert.DoesNotContain(chosen.StartUtc, shown.Select(s => s.StartUtc));
+    }
+
     [Fact]
     public void Scenario_8b_a_fourth_slot_with_no_day_named_stays_on_the_offered_day()
     {

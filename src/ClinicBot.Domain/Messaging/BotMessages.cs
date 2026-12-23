@@ -43,6 +43,13 @@ public static class BotMessages
             "Next available appointments:\n1) {slot1_label}\n2) {slot2_label}\n3) {slot3_label}"),
         ["btn_more_times"] = new("أوقات تانية", "More times"),
 
+        // The three buttons are the fastest path for a patient with no preference; this
+        // line is for the one who knows their time. Only three buttons fit in a WhatsApp
+        // message, so without it the shortlist READS like the whole of availability.
+        ["slots_range_hint"] = new(
+            "أو اكتبلي أي وقت يناسبك — عندنا مواعيد كل {slot} دقيقة من {open} لـ {close}.",
+            "Or just tell me any time that suits you — we have appointments every {slot} minutes from {open} to {close}."),
+
         // 4.4 booking summary
         ["booking_summary_body"] = new(
             "تأكيد الحجز:\nالخدمة: {name}\nالوقت: {slot_label} ({duration} دقيقة)\nالمكان: {address}\nالسعر: {price} درهم — يُدفع في العيادة\nنأكد الحجز؟",

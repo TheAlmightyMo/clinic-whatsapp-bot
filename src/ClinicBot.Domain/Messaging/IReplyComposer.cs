@@ -69,6 +69,12 @@ public sealed class LlmReplyComposer : IReplyComposer
             }
         }
 
+        if (!string.IsNullOrWhiteSpace(facts.BookingRange))
+        {
+            sb.Append("- END the message with this line, copied EXACTLY as written:\n    ")
+              .Append(facts.BookingRange).Append('\n');
+        }
+
         sb.Append('\n');
         sb.Append("Rules: keep every number exactly as written above. Never mention another ");
         sb.Append("treatment. Never promise a time that is not listed. No greeting unless the ");

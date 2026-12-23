@@ -352,6 +352,15 @@ public sealed class InboundProcessor
                 var composed = await _composer.ComposeAsync(facts, body, result.Language, ct);
                 if (composed is not null)
                 {
+                    // The range line is a guarantee, not wording: without it the three
+                    // buttons read as the whole of availability. If the composer dropped
+                    // it, put it back rather than discarding an otherwise good reply.
+                    if (facts.BookingRange is { Length: > 0 } range
+                        && !composed.Contains(range, StringComparison.Ordinal))
+                    {
+                        composed = composed.TrimEnd() + "\n" + range;
+                    }
+
                     outbound = WithBody(outbound, composed);
                     body = composed;
                 }

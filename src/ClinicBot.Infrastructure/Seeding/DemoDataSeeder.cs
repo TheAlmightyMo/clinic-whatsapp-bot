@@ -53,10 +53,33 @@ public sealed class DemoDataSeeder
 
         var now = DateTime.UtcNow;
         var tz = ResolveTimeZone(clinic.Timezone);
-        DateTime SlotUtc(int daysAhead, int hourLocal)
+
+        // THE GUARD (instinct): a demo booking must be one the clinic could really take.
+        // A hardcoded "two days ahead" lands on a closed day whenever the seed runs on the
+        // wrong weekday, and an appointment on a day the bot calls closed is exactly what
+        // gets noticed on camera. So the slots are resolved against the real working hours
+        // before anything is written, and nothing is written if they cannot be.
+        var workingHours = await _db.WorkingHours.Where(w => w.ClinicId == clinic.Id).ToListAsync(ct);
+        if (workingHours.Count == 0)
         {
-            var local = DateTime.SpecifyKind(TimeZoneInfo.ConvertTimeFromUtc(now, tz).Date.AddDays(daysAhead).AddHours(hourLocal), DateTimeKind.Unspecified);
-            return TimeZoneInfo.ConvertTimeToUtc(local, tz);
+            _logger.LogWarning(
+                "No working hours for {Slug}; skipping the demo bookings rather than seeding times the clinic may not keep", _slug);
+            return;
+        }
+
+        var taken = new List<DemoSlot>();
+        var slot1 = FindDemoSlot(clinic, workingHours, tz, now, daysAhead: 1, hourLocal: 11, whitening.DurationMinutes, taken);
+        if (slot1 is { } first)
+        {
+            taken.Add(first);
+        }
+
+        var slot2 = FindDemoSlot(clinic, workingHours, tz, now, daysAhead: 2, hourLocal: 15, cleaning.DurationMinutes, taken);
+        if (slot1 is null || slot2 is null)
+        {
+            _logger.LogWarning(
+                "Could not place both demo bookings inside {Slug}'s working hours; skipping them", _slug);
+            return;
         }
 
         // --- Scenario 1: a completed booking, full timeline (SL-1001) ---
@@ -75,7 +98,7 @@ public sealed class DemoDataSeeder
         AddEvent(convA.Id, ConversationEventType.Intent, now.AddMinutes(-41), detail: new { intent = "BookService", service = "whitening" });
         AddEvent(convA.Id, ConversationEventType.Booking, now.AddMinutes(-39), detail: new { bookingNumber = "SL-1001" });
         AddEvent(convA.Id, ConversationEventType.Calendar, now.AddMinutes(-39).AddSeconds(2), detail: new { status = "synced", eventId = "demo-evt-1" });
-        AddAppointment(clinic, layla.Id, convA.Id, whitening, "SL-1001", SlotUtc(1, 11), now);
+        AddAppointment(clinic, layla.Id, convA.Id, whitening, "SL-1001", slot1.Value.StartUtc, now);
 
         // --- Scenario 2: handed off to the team (medical question) ---
         var omar = NewPatient(clinic.Id, "EG.DEMO.OMAR", "15550100002", "Omar_K", "Omar Khaled", now);
@@ -99,7 +122,7 @@ public sealed class DemoDataSeeder
         _db.AddRange(sara, convC);
         AddMessage(convC.Id, MessageDirection.Out, MessageType.Text, "تم تأكيد حجزك ✅\nرقم الحجز: SL-1002", DeliveryStatus.Delivered, SentBy.Bot, now.AddMinutes(-120));
         AddEvent(convC.Id, ConversationEventType.Booking, now.AddMinutes(-120), detail: new { bookingNumber = "SL-1002" });
-        AddAppointment(clinic, sara.Id, convC.Id, cleaning, "SL-1002", SlotUtc(2, 15), now);
+        AddAppointment(clinic, sara.Id, convC.Id, cleaning, "SL-1002", slot2.Value.StartUtc, now);
 
         await _db.SaveChangesAsync(ct);
         _logger.LogInformation("Seeded demo scenarios (2 bookings, 1 handoff)");
@@ -139,6 +162,57 @@ public sealed class DemoDataSeeder
             Status = AppointmentStatus.Booked, PriceAmount = service.PriceAmount, Currency = clinic.Currency,
             GoogleEventId = "demo-" + bookingNumber, CalendarSync = CalendarSync.Synced, CreatedAt = now.AddMinutes(-39), UpdatedAt = now,
         });
+
+    /// <summary>A demo appointment's resolved window, so the next one can avoid it.</summary>
+    private readonly record struct DemoSlot(DateTime StartUtc, DateTime EndUtc);
+
+    /// <summary>
+    /// The first slot at or after <paramref name="daysAhead"/> that the clinic could
+    /// really take: an open day, the requested local hour inside that day's working
+    /// hours, the whole duration fitting before closing, the start on the slot grid, and
+    /// no overlap with a demo appointment already placed. Null when no such slot exists
+    /// within two weeks — the caller then seeds nothing rather than an impossible time.
+    /// </summary>
+    private static DemoSlot? FindDemoSlot(
+        Clinic clinic, IReadOnlyList<WorkingHour> workingHours, TimeZoneInfo tz, DateTime now,
+        int daysAhead, int hourLocal, int durationMinutes, IReadOnlyList<DemoSlot> taken)
+    {
+        var today = TimeZoneInfo.ConvertTimeFromUtc(now, tz).Date;
+
+        for (var offset = daysAhead; offset <= daysAhead + 14; offset++)
+        {
+            var date = today.AddDays(offset);
+            var hours = workingHours.FirstOrDefault(w => w.DayOfWeek == (short)(int)date.DayOfWeek);
+            if (hours is null || hours.IsClosed || hours.OpensAt is null || hours.ClosesAt is null)
+            {
+                continue; // the clinic is closed that day
+            }
+
+            var startLocal = date.AddHours(hourLocal);
+            var opens = date + hours.OpensAt.Value.ToTimeSpan();
+            var closes = date + hours.ClosesAt.Value.ToTimeSpan();
+            if (startLocal < opens || startLocal.AddMinutes(durationMinutes) > closes)
+            {
+                continue; // before opening, or it would run past closing
+            }
+
+            if (clinic.SlotMinutes > 0 && (startLocal - opens).TotalMinutes % clinic.SlotMinutes != 0)
+            {
+                continue; // off the slot grid, so the bot would never offer it
+            }
+
+            var startUtc = TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(startLocal, DateTimeKind.Unspecified), tz);
+            var endUtc = startUtc.AddMinutes(durationMinutes);
+            if (taken.Any(t => startUtc < t.EndUtc && t.StartUtc < endUtc))
+            {
+                continue; // would double-book another demo appointment
+            }
+
+            return new DemoSlot(startUtc, endUtc);
+        }
+
+        return null;
+    }
 
     private static TimeZoneInfo ResolveTimeZone(string id)
     {

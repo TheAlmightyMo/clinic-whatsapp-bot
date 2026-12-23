@@ -123,6 +123,7 @@ public static class ReplyValidator
         Allow(facts.ServiceName);
         Allow(facts.Price?.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
         Allow(facts.DurationMinutes?.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Allow(facts.BookingRange);
 
         if (facts.SlotLabels is { Count: > 0 })
         {
