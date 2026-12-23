@@ -23,6 +23,9 @@ namespace ClinicBot.Infrastructure.Persistence.Migrations
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.HasSequence("booking_number_seq")
+                .StartsAt(1003L);
+
             modelBuilder.Entity("ClinicBot.Domain.Entities.Appointment", b =>
                 {
                     b.Property<Guid>("Id")

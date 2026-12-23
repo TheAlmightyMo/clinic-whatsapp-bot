@@ -864,6 +864,52 @@ public class InboundProcessorTests
         await tx.RollbackAsync();
     }
 
+    /// <summary>
+    /// The booking number must not be derived from the rows. Counting them is a
+    /// read-then-write: two patients booking different times at the same instant compute
+    /// the same number, the unique index refuses the loser, and that turn ends in
+    /// silence. Deleting a row is the deterministic stand-in for that race — under
+    /// counting the next booking reuses the number, under a sequence it cannot.
+    /// </summary>
+    [Fact]
+    public async Task Booking_numbers_never_repeat_even_when_the_rows_change_underneath()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var f = await ReadyToConfirmAsync(db);
+        var chosen = f.Conversation.OfferedSlots!;
+
+        await Processor(db).ProcessAsync(ButtonReply("book:confirm", "wamid.SEQ1"));
+        var first = (await db.Appointments.AsNoTracking().SingleAsync(a => a.ClinicId == f.Clinic.Id)).BookingNumber;
+
+        // Take the row away entirely, so a count-based number would start over.
+        await db.Database.ExecuteSqlRawAsync(
+            "DELETE FROM reminder_outbox WHERE appointment_id IN (SELECT id FROM appointments WHERE clinic_id = {0})",
+            f.Clinic.Id);
+        await db.Database.ExecuteSqlRawAsync("DELETE FROM appointments WHERE clinic_id = {0}", f.Clinic.Id);
+        db.ChangeTracker.Clear();
+
+        var conversation = await db.Conversations.FirstAsync(c => c.Id == f.Conversation.Id);
+        conversation.State = ConversationState.AwaitingConfirm;
+        conversation.OfferedSlots = chosen;
+        conversation.PendingServiceId = f.Service.Id;
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        await Processor(db).ProcessAsync(ButtonReply("book:confirm", "wamid.SEQ2"));
+        var second = (await db.Appointments.AsNoTracking().SingleAsync(a => a.ClinicId == f.Clinic.Id)).BookingNumber;
+
+        Assert.NotEqual(first, second);
+        Assert.True(
+            int.Parse(second["SL-".Length..]) > int.Parse(first["SL-".Length..]),
+            $"{second} should come after {first}: the number must advance, not be recomputed");
+
+        await tx.RollbackAsync();
+    }
+
     /// <summary>Lets a test look at the database at the exact moment a message is sent.</summary>
     private sealed class InspectingSender : IWhatsAppSender
     {

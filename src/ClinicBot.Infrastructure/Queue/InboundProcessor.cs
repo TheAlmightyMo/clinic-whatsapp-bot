@@ -694,10 +694,16 @@ public sealed class InboundProcessor
     private async Task<DraftBooking> CreateBookingAsync(
         Conversation conversation, Patient patient, Clinic clinic, BookingRequest request, DateTime now, CancellationToken ct)
     {
-        // Seed carries SL-1001/SL-1002, so the first real booking is SL-1003. The
-        // unique index makes a rare collision fail the save rather than double book.
-        var count = await _db.Appointments.CountAsync(a => a.ClinicId == clinic.Id, ct);
-        var bookingNumber = $"SL-{1001 + count}";
+        // The number comes from a database sequence, not from counting the rows. Counting
+        // is a read-then-write: two patients booking different times at the same instant
+        // both compute the same number, the unique index refuses the loser, and that turn
+        // ends in silence. A sequence cannot hand out the same value twice, so the
+        // collision is impossible rather than unlikely (the same move as the commit
+        // point). It starts at 1003 because the seeder writes SL-1001 and SL-1002.
+        var next = await _db.Database
+            .SqlQueryRaw<long>($"SELECT nextval('{AppDbContext.BookingNumberSequence}') AS \"Value\"")
+            .SingleAsync(ct);
+        var bookingNumber = $"SL-{next}";
 
         var appointment = new Appointment
         {

@@ -72,6 +72,19 @@ public class ConversationModelTests
         ("wait", null, null, 1),
     };
 
+    /// <summary>
+    /// Invariants known to be open, each with the reason. Listed so they are visible
+    /// rather than silently tolerated: removing one from here is the change that turns
+    /// its fix green, and an invariant that breaks WITHOUT being listed fails the suite.
+    /// </summary>
+    private static readonly Dictionary<string, string> KnownOpen = new(StringComparer.Ordinal)
+    {
+        [ConversationInvariants.NoOverlappingBookings] =
+            "deliberate: the unique index keys on the start instant, so a 60-minute treatment at "
+            + "11:00 and a 30-minute one at 11:30 both stand. Closing it needs an exclusion "
+            + "constraint over a tstzrange (recorded in CLAUDE.md). No walk has reached it yet.",
+    };
+
     private static readonly int TotalWeight = Actions.Sum(a => a.Weight);
 
     private static (string Name, string? Text, string? ReplyId, int Weight) PickAction(Random rng)
@@ -173,19 +186,8 @@ public class ConversationModelTests
 
         await tx.RollbackAsync();
 
-        // Known-open invariants are listed here with the reason, so they are visible
-        // rather than silently tolerated — and so removing one from this list is the
-        // change that turns a fix green. An invariant that breaks and is NOT listed
-        // fails the suite.
-        var knownOpen = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            [ConversationInvariants.NoOverlappingBookings] =
-                "deliberate: the unique index keys on the start instant; closing it needs an "
-                + "exclusion constraint over a tstzrange (recorded in CLAUDE.md)",
-        };
-
         var unexpected = surface
-            .Where(kv => !knownOpen.ContainsKey(kv.Key))
+            .Where(kv => !KnownOpen.ContainsKey(kv.Key))
             .Select(kv => $"{kv.Key}\n    first at {kv.Value.Seed}: {kv.Value.Detail}\n    actions: {kv.Value.Trace}")
             .ToList();
 
