@@ -105,6 +105,13 @@ public static class BotMessages
         // Clinic-facing, not patient-facing: the two messages sent to the clinic's own
         // number so a booking or a handoff reaches a person instead of waiting in a
         // dashboard nobody has open. Kept here so every word the bot sends is in one file.
+        // A new booking replaces the old one, so the old time stops being held. Said
+        // plainly: a patient who is not told still believes the first appointment stands,
+        // and turns up for whichever they remember.
+        ["previous_released"] = new(
+            "\nحجزك القديم {booking_number} ({slot}) اتلغى، والميعاد ده مابقاش محجوز ليك.",
+            "\nYour previous booking {booking_number} ({slot}) is cancelled, so that time is no longer held for you."),
+
         ["clinic_new_booking"] = new(
             "حجز جديد 🦷\nرقم الحجز: {booking_number}\nالخدمة: {name}\nالوقت: {slot_label}\nالمريض: {patient}",
             "New booking 🦷\nBooking number: {booking_number}\nService: {name}\nTime: {slot_label}\nPatient: {patient}"),

@@ -30,6 +30,19 @@ ConversationStateMachine covers the normal path; closing the gap properly means 
 PostgreSQL exclusion constraint over a tstzrange, which is a bigger change than the
 demo needs. Do not "fix" it with application-side locking.
 
+Prefer making the wrong thing impossible to testing that it does not happen. Two rules
+are structural now and should stay that way: every state change of a turn is committed at
+one point above the send loop, so no reply can assert something uncommitted; and a
+patient's previous appointment is released in that same commit, so two live bookings
+cannot exist between two writes. When a rule can be moved from discipline into structure,
+move it.
+
+The invariants live in `ConversationInvariants` and are checked after every action of
+every random walk (`ConversationModelTests`), against the database rather than a returned
+object — both of the serious bugs were invisible in the return value and obvious in the
+row. Add to the invariants rather than only adding scenarios: a scenario covers what
+someone thought of, and neither of those bugs was.
+
 A test proves the code does what was decided. It does not prove the decision was right.
 So when a new finding contradicts a passing test, re-examine the decision, not the
 finding. Do not treat the test as the answer and the report as the mistake.

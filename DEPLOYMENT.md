@@ -42,7 +42,12 @@ do **not** live inside that window:
   last message. For a real clinic this path needs a template.
 - **Review requests.** Sent after the appointment ends, so the same applies.
 
-So before the first paying client:
+### Required before a paying client
+
+All three — **appointment reminders, review requests and the clinic notification** — are
+blocked on approved templates. Until then they work in testing and not in production.
+**Do not demonstrate any of the three as finished**, and do not let a proposal imply they
+are.
 
 1. Create and submit **utility** templates for the reminder, the review request and the
    clinic notification. Approval is not instant; allow for a rejection and a rewrite.
@@ -53,8 +58,7 @@ So before the first paying client:
 3. `IWhatsAppSender` currently sends text, interactive button and interactive list
    messages. A template is a fourth payload shape and needs adding to
    `WhatsAppPayload.Build`, not just a different body string.
-4. Until that is done, state plainly to the clinic that reminders and the clinic
-   notification work in testing but are not live. Do not demonstrate them as finished.
+4. Until that is done, state plainly to the clinic which of the three are not live.
 
 Nothing in the booking conversation itself is affected: a patient who writes gets a
 greeting, a card, slots, a summary, a confirmation and a cancellation, all inside the

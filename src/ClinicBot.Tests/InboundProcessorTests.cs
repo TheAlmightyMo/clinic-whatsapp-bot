@@ -804,6 +804,66 @@ public class InboundProcessorTests
         await tx.RollbackAsync();
     }
 
+    /// <summary>
+    /// Book, then reschedule. Exactly ONE live booking may exist afterwards and the old
+    /// slot must be free again — a patient holding two appointments holds two slots and
+    /// gets two reminders, and turns up for whichever they remember. Found by the random
+    /// walk (I1), not by anyone writing this scenario down.
+    /// </summary>
+    [Fact]
+    public async Task Rescheduling_releases_the_previous_booking_and_frees_its_slot()
+    {
+        var conn = GetConnectionString();
+        if (conn is null) return;
+
+        await using var db = NewContext(conn);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var f = await ReadyToConfirmAsync(db);
+
+        var calendar = new RecordingCalendar();
+        await Processor(db, calendar: calendar).ProcessAsync(ButtonReply("book:confirm", "wamid.RB1"));
+        var first = await db.Appointments.AsNoTracking().SingleAsync(a => a.ClinicId == f.Clinic.Id);
+        Assert.Equal(AppointmentStatus.Booked, first.Status);
+
+        // Give it a calendar event, as the sync worker would, so the release has one to remove.
+        (await db.Appointments.FirstAsync(a => a.Id == first.Id)).GoogleEventId = "evt-" + first.BookingNumber;
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        // Reschedule: ask for a different time, take the first offer, confirm it.
+        await Processor(db, calendar: calendar).ProcessAsync(TextMsg("عايز اغير الميعاد", "wamid.RB2"));
+        await Processor(db, calendar: calendar).ProcessAsync(ButtonReply("slot:1", "wamid.RB3"));
+        await Processor(db, calendar: calendar).ProcessAsync(ButtonReply("book:confirm", "wamid.RB4"));
+        db.ChangeTracker.Clear();
+
+        var all = await db.Appointments.AsNoTracking().Where(a => a.ClinicId == f.Clinic.Id).ToListAsync();
+        var liveNow = all.Where(a => a.Status == AppointmentStatus.Booked).ToList();
+
+        // Exactly one live booking, and it is not the original.
+        var only = Assert.Single(liveNow);
+        Assert.NotEqual(first.Id, only.Id);
+        Assert.NotEqual(first.StartsAt, only.StartsAt);
+
+        // The old one is cancelled, its slot is free, its reminder is stopped and its
+        // calendar event is gone.
+        var old = all.Single(a => a.Id == first.Id);
+        Assert.Equal(AppointmentStatus.Cancelled, old.Status);
+        Assert.DoesNotContain(all, a => a.Status == AppointmentStatus.Booked && a.StartsAt == first.StartsAt);
+        Assert.False(await db.ReminderOutbox.AsNoTracking()
+            .AnyAsync(r => r.AppointmentId == first.Id && r.ProcessedAt == null));
+        Assert.Contains("evt-" + first.BookingNumber, calendar.Deleted);
+        Assert.Null(old.GoogleEventId);
+
+        // And the patient was told the old time is no longer held.
+        var confirmation = await db.Messages.AsNoTracking()
+            .Where(m => m.ConversationId == f.Conversation.Id && m.Direction == MessageDirection.Out)
+            .OrderByDescending(m => m.CreatedAt).FirstAsync();
+        Assert.Contains(first.BookingNumber, confirmation.Body!);
+        Assert.Contains("مابقاش محجوز", confirmation.Body!);
+
+        await tx.RollbackAsync();
+    }
+
     /// <summary>Lets a test look at the database at the exact moment a message is sent.</summary>
     private sealed class InspectingSender : IWhatsAppSender
     {

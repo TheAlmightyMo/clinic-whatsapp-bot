@@ -247,37 +247,6 @@ public sealed class InboundProcessor
         var result = _stateMachine.Handle(turn);
         Apply(result);
 
-        // T13: the machine decided to book; we persist the appointment + reminder and
-        // learn the booking_number, which the confirmation message still needs.
-        string? bookingNumber = null;
-        if (result.Booking is { } request)
-        {
-            var booking = await CreateBookingAsync(conversation, patient, clinic, request, now, ct);
-
-            // The booking is written BEFORE the patient is told about it. The unique index
-            // is the real arbiter of a race, so a confirmation sent first would leave the
-            // loser holding a booking number for a row that was never saved. If the index
-            // refuses it, the turn becomes "that time was just taken" with fresh slots —
-            // never silence (instinct).
-            if (await SlotWasTakenAsync(booking, ct))
-            {
-                var withWinner = turn with
-                {
-                    BookedSlots = booked.Append(new BookedSlot(request.StartUtc, request.EndUtc)).ToList(),
-                };
-
-                result = _stateMachine.SlotJustTaken(withWinner);
-                Apply(result);
-                _logger.LogWarning(
-                    "Slot {Start:o} was taken while booking it; offered the next available instead", request.StartUtc);
-            }
-            else
-            {
-                bookingNumber = booking.Appointment.BookingNumber;
-                await NotifyClinicOfBookingAsync(clinic, patient, services, booking.Appointment, ct);
-            }
-        }
-
         void Apply(TransitionResult applied)
         {
             conversation.State = applied.State;
@@ -304,56 +273,21 @@ public sealed class InboundProcessor
             }
         }
 
-        // (continues below; everything that changes state must happen before the commit)
+        // Releasing the previous appointment and writing the new one are ONE commit. A
+        // reschedule that books first and releases afterwards leaves the patient holding
+        // two live bookings, two held slots and two reminders in the gap — and if the
+        // second half never runs, forever.
+        var released = await ReleaseBookingAsync(result, liveBooking, now, ct);
 
-        // The bot told the patient the booking is cancelled, so the row must not stay
-        // live: cancel it and stop its reminder (instinct #2).
-        if (result.CancelsBookingNumber is { } cancelled && liveBooking is not null
-            && liveBooking.BookingNumber == cancelled)
+        // T13: the machine decided to book; the appointment and its reminder are written
+        // here and the booking_number comes back for the confirmation message.
+        DraftBooking? draft = null;
+        if (result.Booking is { } request)
         {
-            liveBooking.Status = AppointmentStatus.Cancelled;
-            liveBooking.UpdatedAt = now;
-            var pendingReminders = await _db.ReminderOutbox
-                .Where(r => r.AppointmentId == liveBooking.Id && r.ProcessedAt == null)
-                .ToListAsync(ct);
-            foreach (var reminder in pendingReminders)
-            {
-                reminder.ProcessedAt = now; // never remind about a cancelled visit
-            }
-
-            // Remove the clinic's calendar event, or that slot looks taken and gets
-            // double-booked. The local cancellation stands either way — the patient has
-            // already been told — and a failure is recorded for a retry or a manual fix.
-            if (!string.IsNullOrEmpty(liveBooking.GoogleEventId))
-            {
-                var removal = await _calendar.DeleteEventAsync(liveBooking.GoogleEventId, ct);
-                if (removal.Success)
-                {
-                    liveBooking.GoogleEventId = null;
-                    liveBooking.CalendarSync = CalendarSync.Synced;
-                    liveBooking.CalendarError = null;
-                }
-                else
-                {
-                    liveBooking.CalendarSync = CalendarSync.Failed;
-                    liveBooking.CalendarError = removal.Error;
-                    _logger.LogWarning(
-                        "Booking {Number} cancelled locally but its calendar event remains: {Error}",
-                        cancelled, removal.Error);
-                }
-            }
-
-            _logger.LogInformation("Cancelled booking {Number} for this patient", cancelled);
+            draft = await CreateBookingAsync(conversation, patient, clinic, request, now, ct);
         }
 
-        foreach (var evt in result.Events)
-        {
-            _db.ConversationEvents.Add(new ConversationEvent
-            {
-                Id = UuidV7.NewGuid(), ConversationId = conversation.Id, Type = evt.Type,
-                FromState = evt.FromState, ToState = evt.ToState, Detail = Detail(evt.Detail), CreatedAt = now,
-            });
-        }
+        var events = AddEvents(conversation.Id, result, now);
 
         // ─── THE COMMIT POINT ───────────────────────────────────────────────────────
         // THE RULE (instinct): no message that asserts a state change may be sent before
@@ -364,9 +298,69 @@ public sealed class InboundProcessor
         // row that was never saved, and they turn up for it.
         // If the commit fails we say NOTHING: silence is bad, but asserting something
         // that did not happen is worse, and the patient can retry.
-        if (!await CommitStateAsync(conversation.Id, ct))
+        string? bookingNumber = null;
+        var outcome = await CommitStateAsync(conversation.Id, ct);
+        if (outcome is CommitOutcome.Failed || (outcome is CommitOutcome.SlotTaken && draft is null))
         {
-            return;
+            return; // nothing was written, so nothing may be claimed
+        }
+
+        if (outcome is CommitOutcome.SlotTaken)
+        {
+            // The slot went between reading availability and writing the row. Undo the
+            // whole turn's writes — the release included, because the previous
+            // appointment must stay live when the new one could not be made — and say so.
+            var taken = result.Booking!;
+            await WithdrawAsync(draft!, released, events, ct);
+            draft = null;
+            released = null;
+
+            result = _stateMachine.SlotJustTaken(turn with
+            {
+                BookedSlots = booked.Append(new BookedSlot(taken.StartUtc, taken.EndUtc)).ToList(),
+            });
+            Apply(result);
+            events = AddEvents(conversation.Id, result, now);
+            _logger.LogWarning("Slot {Start:o} was taken while booking it; offered the next available", taken.StartUtc);
+
+            if (await CommitStateAsync(conversation.Id, ct) is not CommitOutcome.Committed)
+            {
+                return;
+            }
+        }
+
+        if (draft is not null)
+        {
+            bookingNumber = draft.Appointment.BookingNumber;
+            await NotifyClinicOfBookingAsync(clinic, patient, services, draft.Appointment, ct);
+        }
+
+        // The calendar is an external call, so it cannot sit inside the transaction — but
+        // it can sit right after it. A failure is recorded as Failed, which is what makes
+        // the retry sweep able to see it; the cancellation itself stands regardless.
+        if (released is { EventId: { Length: > 0 } eventId } releasedBooking)
+        {
+            var removal = await _calendar.DeleteEventAsync(eventId, ct);
+            var row = await _db.Appointments.FirstOrDefaultAsync(a => a.Id == releasedBooking.AppointmentId, ct);
+            if (row is not null)
+            {
+                if (removal.Success)
+                {
+                    row.GoogleEventId = null;
+                    row.CalendarSync = CalendarSync.Synced;
+                    row.CalendarError = null;
+                }
+                else
+                {
+                    row.CalendarSync = CalendarSync.Failed;
+                    row.CalendarError = removal.Error;
+                    _logger.LogWarning(
+                        "Booking {Number} is cancelled but its calendar event remains; left for the retry sweep: {Error}",
+                        releasedBooking.BookingNumber, removal.Error);
+                }
+
+                await CommitStateAsync(conversation.Id, ct);
+            }
         }
 
         // A new handoff: tell the clinic, because the patient is about to be promised that
@@ -470,25 +464,128 @@ public sealed class InboundProcessor
         }
     }
 
+    private enum CommitOutcome
+    {
+        Committed,
+
+        /// <summary>The (clinic_id, starts_at) index refused the row: another patient won
+        /// the slot. Recoverable — the turn can be replanned and still speak.</summary>
+        SlotTaken,
+
+        /// <summary>Nothing was written and nothing may be claimed.</summary>
+        Failed,
+    }
+
     /// <summary>
     /// Commits every state change this turn made, before a word is sent about any of
-    /// them. True when the turn may speak. False means nothing was written, so nothing
-    /// may be claimed: the patient hears nothing and can try again, which is recoverable,
-    /// where a confirmation for an uncommitted booking is not.
+    /// them. Anything but <see cref="CommitOutcome.Committed"/> means nothing was written:
+    /// the patient hears nothing and can try again, which is recoverable, where a
+    /// confirmation for an uncommitted booking is not.
     /// </summary>
-    private async Task<bool> CommitStateAsync(Guid conversationId, CancellationToken ct)
+    private async Task<CommitOutcome> CommitStateAsync(Guid conversationId, CancellationToken ct)
     {
         try
         {
             await _db.SaveChangesAsync(ct);
-            return true;
+            return CommitOutcome.Committed;
+        }
+        catch (DbUpdateException ex) when (IsSlotRaceViolation(ex))
+        {
+            return CommitOutcome.SlotTaken;
         }
         catch (DbUpdateException ex)
         {
             _logger.LogError(
                 ex, "Could not commit the state for conversation {Conversation}; said nothing rather than claiming it",
                 conversationId);
-            return false;
+            return CommitOutcome.Failed;
+        }
+    }
+
+    /// <summary>An appointment released by this turn, and the calendar event that still
+    /// has to go — after the commit, because an external call cannot sit inside it.</summary>
+    private sealed record ReleasedBooking(Guid AppointmentId, string BookingNumber, string? EventId);
+
+    /// <summary>
+    /// Releases the appointment this turn ends: cancels the row and stops its reminder,
+    /// in the same commit as whatever replaces it. Used both by an outright cancellation
+    /// and by a reschedule, because they are the same act — the old time stops being held.
+    /// </summary>
+    private async Task<ReleasedBooking?> ReleaseBookingAsync(
+        TransitionResult result, Appointment? liveBooking, DateTime now, CancellationToken ct)
+    {
+        if (result.CancelsBookingNumber is not { } number || liveBooking is null
+            || liveBooking.BookingNumber != number)
+        {
+            return null;
+        }
+
+        liveBooking.Status = AppointmentStatus.Cancelled;
+        liveBooking.UpdatedAt = now;
+
+        var pending = await _db.ReminderOutbox
+            .Where(r => r.AppointmentId == liveBooking.Id && r.ProcessedAt == null)
+            .ToListAsync(ct);
+        foreach (var reminder in pending)
+        {
+            reminder.ProcessedAt = now; // never remind about a visit that is not happening
+        }
+
+        _logger.LogInformation("Released booking {Number}", number);
+        return new ReleasedBooking(liveBooking.Id, number, liveBooking.GoogleEventId);
+    }
+
+    private IReadOnlyList<ConversationEvent> AddEvents(Guid conversationId, TransitionResult result, DateTime now)
+    {
+        var added = new List<ConversationEvent>();
+        foreach (var evt in result.Events)
+        {
+            var entity = new ConversationEvent
+            {
+                Id = UuidV7.NewGuid(), ConversationId = conversationId, Type = evt.Type,
+                FromState = evt.FromState, ToState = evt.ToState, Detail = Detail(evt.Detail), CreatedAt = now,
+            };
+            _db.ConversationEvents.Add(entity);
+            added.Add(entity);
+        }
+
+        return added;
+    }
+
+    /// <summary>
+    /// Takes back everything this turn wrote after a refused commit. SaveChanges is
+    /// transactional so nothing reached the database, but the change tracker still holds
+    /// it all: the new rows are detached and the released appointment is RELOADED, which
+    /// is what puts its committed values back and keeps it live.
+    /// </summary>
+    private async Task WithdrawAsync(
+        DraftBooking draft, ReleasedBooking? released, IReadOnlyList<ConversationEvent> events, CancellationToken ct)
+    {
+        _db.Entry(draft.Appointment).State = EntityState.Detached;
+        _db.Entry(draft.Reminder).State = EntityState.Detached;
+        _db.Entry(draft.Event).State = EntityState.Detached;
+
+        foreach (var evt in events)
+        {
+            _db.Entry(evt).State = EntityState.Detached;
+        }
+
+        if (released is null)
+        {
+            return;
+        }
+
+        var appointment = _db.ChangeTracker.Entries<Appointment>()
+            .FirstOrDefault(e => e.Entity.Id == released.AppointmentId);
+        if (appointment is not null)
+        {
+            await appointment.ReloadAsync(ct);
+        }
+
+        foreach (var reminder in _db.ChangeTracker.Entries<ReminderOutbox>()
+                     .Where(e => e.Entity.AppointmentId == released.AppointmentId).ToList())
+        {
+            await reminder.ReloadAsync(ct);
         }
     }
 
@@ -586,30 +683,6 @@ public sealed class InboundProcessor
     /// <summary>An appointment written to the change tracker but not yet committed, with
     /// the rows that must be withdrawn with it if the unique index refuses the slot.</summary>
     private sealed record DraftBooking(Appointment Appointment, ReminderOutbox Reminder, ConversationEvent Event);
-
-    /// <summary>
-    /// Commits the drafted booking and reports whether the slot had already gone. A
-    /// unique violation on (clinic_id, starts_at) for booked rows means another patient
-    /// won the race: the draft is withdrawn so the turn can continue as "that time was
-    /// just taken". Any other failure is left to the caller's normal save.
-    /// </summary>
-    private async Task<bool> SlotWasTakenAsync(DraftBooking booking, CancellationToken ct)
-    {
-        try
-        {
-            await _db.SaveChangesAsync(ct);
-            return false;
-        }
-        catch (DbUpdateException ex) when (IsSlotRaceViolation(ex))
-        {
-            // SaveChanges is transactional, so nothing was written. Drop just the booking
-            // rows; the rest of the turn is still valid and saves at the end.
-            _db.Entry(booking.Appointment).State = EntityState.Detached;
-            _db.Entry(booking.Reminder).State = EntityState.Detached;
-            _db.Entry(booking.Event).State = EntityState.Detached;
-            return true;
-        }
-    }
 
     /// <summary>True for the (clinic_id, starts_at) unique index on booked rows — the
     /// double-booking guard — and not for any other unique violation.</summary>

@@ -511,6 +511,20 @@ public sealed class ConversationStateMachine
             .Replace("{duration}", Num(service.DurationMinutes, lang))
             .Replace("{address}", lang == "en" ? turn.Clinic.AddressEn : turn.Clinic.AddressAr);
 
+        // A patient may hold only one appointment: confirming a new time RELEASES the
+        // previous one, in the same breath and the same commit. Saying so is part of the
+        // release — otherwise the patient keeps believing the old time still stands.
+        var replaced = turn.NearestAppointment is { } previous && previous.StartUtc != chosen.StartUtc
+            ? previous
+            : null;
+        if (replaced is not null)
+        {
+            var (prevAr, prevEn) = _slotService.Label(replaced.StartUtc, turn.Clinic);
+            body += BotMessages.Get("previous_released", lang)
+                .Replace("{booking_number}", replaced.BookingNumber)
+                .Replace("{slot}", lang == "en" ? prevEn : prevAr);
+        }
+
         // Some services carry pre-visit instructions, sent right after the confirmation.
         var messages = new List<OutboundMessage> { new TextMessage(body) };
         var instructions = lang == "en" ? service.PreInstructionsEn : service.PreInstructionsAr;
@@ -526,6 +540,8 @@ public sealed class ConversationStateMachine
             Booking = new BookingRequest(
                 service.Id, chosen.StartUtc, chosen.StartUtc.AddMinutes(service.DurationMinutes),
                 service.PriceAmount, turn.Clinic.Currency),
+            // The caller cancels this one in the same commit as the new booking.
+            CancelsBookingNumber = replaced?.BookingNumber,
             // The caller fills BookingNumber once the database assigns one.
             Facts = new ReplyFacts(
                 "booking_confirmed", Name(service, lang), service.PriceAmount, turn.Clinic.Currency,
